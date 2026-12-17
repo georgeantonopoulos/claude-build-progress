@@ -62,6 +62,9 @@ const START =
  * no end to estimate. `cargo run` with no program arguments launches an app;
  * one with `-- args` (a render, a one-off tool) is finite and keeps its bar.
  */
+// Package-runner flags that take a value, and switches that take none.
+const SCRIPT_VALUE_FLAGS = `(?:${['--prefix', '-w', '--workspace', '--filter', '-F', '-C', '--cwd', '--dir', '--loglevel'].join('|')})`
+const SCRIPT_SWITCHES = `(?:${['-r', '--recursive', '--parallel', '-s', '--silent'].join('|')})`
 const ENDLESS = new RegExp(
   START +
     '(?:' +
@@ -82,7 +85,7 @@ const ENDLESS = new RegExp(
       // Flags before the script: those known to take a value, `--flag=value`,
       // and other flags only where another flag or `run` follows, so
       // `npm --tag dev publish` is not read as `npm dev`.
-      String.raw`(?:npm|pnpm|yarn|bun)(?:${SP}(?:--prefix|-w|--workspace|--filter|-F|-C|--cwd|--dir|--loglevel)${SP}${ARG}|${SP}workspace${SP}${ARG}|${SP}--?[\w-]+=\S+|${SP}(?:-r|--recursive|--parallel|-s|--silent)(?=${SP})|${SP}-[\w-]+(?=${SP}-|${SP}run${END}))*${SP}(?:run(?:${SP}-[\w-]+)*${SP})?(?:dev|start|serve|watch|preview)${END}`,
+      String.raw`(?:npm|pnpm|yarn|bun)(?:${SP}${SCRIPT_VALUE_FLAGS}${SP}${ARG}|${SP}workspace${SP}${ARG}|${SP}--?[\w-]+=\S+|${SP}${SCRIPT_SWITCHES}(?=${SP})|${SP}-[\w-]+(?=${SP}-|${SP}run${END}))*${SP}(?:run(?:${SP}-[\w-]+)*${SP})?(?:dev|start|serve|watch|preview)${END}`,
       String.raw`deno${SP}task${SP}(?:dev|start|serve|watch)${END}`,
       String.raw`webpack(?:-dev-server|${SP}serve)${END}`,
       String.raw`ng${SP}serve${END}`,
@@ -118,11 +121,112 @@ const PREFIX_VALUE_FLAGS: Record<string, string[]> = {
   time: ['-o', '-f'],
 }
 // Commands that only set the scene; the work is in a later one.
-const SETUP_WORDS = new Set(['cd', 'pushd', 'popd', 'set', 'export', 'unset', 'source', '.', 'echo', 'printf', 'mkdir', 'rm', 'cp', 'mv', 'ln', 'test', '[', 'true', 'false', 'local', 'read', 'trap', 'if', 'fi', 'for', 'while', 'done', 'esac', 'case', 'return', 'exit', 'shift'])
+const SETUP_WORDS = new Set([
+  'cd',
+  'pushd',
+  'popd',
+  'set',
+  'export',
+  'unset',
+  'source',
+  '.',
+  'echo',
+  'printf',
+  'mkdir',
+  'rm',
+  'cp',
+  'mv',
+  'ln',
+  'test',
+  '[',
+  'true',
+  'false',
+  'local',
+  'read',
+  'trap',
+  'if',
+  'fi',
+  'for',
+  'while',
+  'done',
+  'esac',
+  'case',
+  'return',
+  'exit',
+  'shift',
+])
 // Programs whose first argument names what they do (`npm install`, `git clone`).
-const SUBCOMMAND_TOOLS = new Set(['cargo', 'npm', 'pnpm', 'yarn', 'bun', 'git', 'go', 'docker', 'podman', 'kubectl', 'gh', 'pip', 'pip3', 'uv', 'poetry', 'brew', 'gradle', 'gradlew', 'mvn', 'dotnet', 'terraform', 'helm', 'swift', 'rustup', 'conda', 'apt', 'apt-get', 'dnf', 'gcloud', 'aws', 'az', 'deno', 'make', 'cmake', 'bazel', 'nix', 'flutter', 'pod', 'fastlane', 'xcrun', 'claude'])
+const SUBCOMMAND_TOOLS = new Set([
+  'cargo',
+  'npm',
+  'pnpm',
+  'yarn',
+  'bun',
+  'git',
+  'go',
+  'docker',
+  'podman',
+  'kubectl',
+  'gh',
+  'pip',
+  'pip3',
+  'uv',
+  'poetry',
+  'brew',
+  'gradle',
+  'gradlew',
+  'mvn',
+  'dotnet',
+  'terraform',
+  'helm',
+  'swift',
+  'rustup',
+  'conda',
+  'apt',
+  'apt-get',
+  'dnf',
+  'gcloud',
+  'aws',
+  'az',
+  'deno',
+  'make',
+  'cmake',
+  'bazel',
+  'nix',
+  'flutter',
+  'pod',
+  'fastlane',
+  'xcrun',
+  'claude',
+])
 // Their flags, before the subcommand, that take a value (`git -C dir clone`).
-const TOOL_VALUE_FLAGS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--manifest-path', '-f', '--file', '--project', '-n', '--namespace', '--context', '--config', '--prefix', '-w', '--workspace', '--filter', '-F', '-H', '--host', '--cwd', '--dir', '--loglevel', '--tag', '--registry', '--otp'])
+const TOOL_VALUE_FLAGS = new Set([
+  '-C',
+  '-c',
+  '--git-dir',
+  '--work-tree',
+  '--manifest-path',
+  '-f',
+  '--file',
+  '--project',
+  '-n',
+  '--namespace',
+  '--context',
+  '--config',
+  '--prefix',
+  '-w',
+  '--workspace',
+  '--filter',
+  '-F',
+  '-H',
+  '--host',
+  '--cwd',
+  '--dir',
+  '--loglevel',
+  '--tag',
+  '--registry',
+  '--otp',
+])
 // The heavy step of a script, preferred as its name when present.
 // Words that only lead into the real command (`sudo`, `env`, `sh -c`).
 const BUILD_LEADS = [
