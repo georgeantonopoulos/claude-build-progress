@@ -1,0 +1,743 @@
+import { expect, mock, test } from 'claude-code/testing'
+
+// The kit's test context, loosely typed for these helpers.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Any = any
+
+const TASKS = '/tmp/c/proj/sess/tasks'
+
+const band = (surface: 'terminal' | 'desktop') =>
+  ({
+    plugin: 'build-progress',
+    component: 'AbovePrompt',
+    surface,
+    props: {
+      hasSurvey: false,
+      isCollapsed: false,
+      isWorking: true,
+      maxRows: 20,
+      bodyColumns: 140,
+      scroll: { offset: 0, bodyRows: 20 },
+      view: {},
+    },
+  }) as const
+
+const ok = { result: { stdout: '', stderr: '', interrupted: false } }
+
+/**
+ * Stands for the engine: a clock the test moves, a store, a session in /repo
+ * whose tasks folder holds one output file the test writes to, and a Bash
+ * run that answers after `runMs` (0: at once) with `answer`.
+ */
+function world(on: Any, opts: { history?: Record<string, unknown>; runMs?: number; answer?: () => unknown } = {}) {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  mock.store(on, opts.history ? { history: opts.history } : {})
+  const file = { exists: false, text: '', mtimeMs: 0 }
+  const toasts: string[] = []
+  const calls = { model: 0, cargoTree: 0, treeArgs: [] as string[][] }
+  const model: { text: string; fails?: boolean } = { text: '120' }
+  const tree = { stdout: '' }
+
+  on('session.start', (_: Any, e: Any) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: '/repo' }))
+  on('session.info', () => ({
+    value: { transcriptPath: '/home/.claude/projects/proj/sess.jsonl', scratchpadDir: '/tmp/c/s/1/scratchpad' },
+  }))
+  on('session.machine', () => ({ value: { sysname: 'Darwin', machine: 'arm64', release: '', packageManagers: [], runtimes: [] } }))
+  on('session.surfaces', () => ({ value: ['terminal'] }))
+  on('session.redact', (_: Any, e: Any) => ({ value: e.text ?? e }))
+  on('fs.stat', (_: Any, e: Any) =>
+    e.path === TASKS ? { value: { kind: 'dir', size: 0, mtimeMs: 0, isLink: false } } : { value: { kind: 'file', size: file.text.length, mtimeMs: file.mtimeMs, isLink: false } },
+  )
+  on('fs.list', () => ({
+    value: file.exists ? [{ name: 'run1.output', kind: 'file', isLink: false, size: file.text.length, mtimeMs: file.mtimeMs }] : [],
+  }))
+  on('fs.read', (_: Any, e: Any) => ({ value: file.text.slice(e.offset ?? 0, (e.offset ?? 0) + (e.length ?? file.text.length)) }))
+  on('model.complete', () => {
+    calls.model += 1
+    if (model.fails) return { value: { isAnswered: false, reason: 'api-error', usage: {} } }
+    return { value: { isAnswered: true, text: model.text, usage: {} } }
+  })
+  on('process.run', (_: Any, e: Any) => {
+    calls.cargoTree += 1
+    calls.treeArgs.push([...(e.argv ?? e.command ?? [])])
+    return { value: { exitCode: 0, stdout: tree.stdout, stderr: '' } }
+  })
+  on('ui.toast', (_: Any, e: Any) => {
+    toasts.push(String(e.text ?? e))
+    return { value: undefined }
+  })
+  const run = async () => {
+    if (opts.runMs) await clock.sleep(opts.runMs)
+    return (opts.answer ?? (() => ok))()
+  }
+  on('tool.run', run)
+  on('tool.call', run)
+
+  /** The command starts writing output now. */
+  const write = (text: string) => {
+    file.exists = true
+    file.mtimeMs = clock.now()
+    file.text += text
+  }
+  return { clock, toasts, write, calls, model, tree }
+}
+
+const start = ($: Any) => $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+const bash = ($: Any, command: string, more: Record<string, unknown> = {}) =>
+  $.tool.call({ tool: 'Bash', command, ...more })
+
+/** Every line of text the band draws, joined. */
+async function bandText($: Any, surface: 'terminal' | 'desktop' = 'terminal') {
+  const ui = await $.ui.mount(band(surface))
+  const texts: string[] = []
+  for (const pattern of [/left|estimating|longer|done|failed|stopped|\(/, /\[|Compiling|Building|frame/]) {
+    const found = await ui.find({ type: 'Text', text: pattern })
+    if (found?.text) texts.push(found.text)
+  }
+  await ui.unmount()
+  return texts.join(' | ')
+}
+
+test('any command shows a bar estimated from the counter it prints', async ($, on) => {
+  const w = world(on, { runMs: 60_000 })
+  await start($)
+  const running = bash($, 'ninja -C build')
+  await w.clock.advance(1000)
+  w.write('[12/48] Building CXX object foo.o\n')
+  await w.clock.advance(4000)
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const text = await bandText($, surface)
+    expect(text).toMatch(/left \(from its output\)/)
+    expect(text).toMatch(/\[12\/48\]/)
+  }
+  await w.clock.advance(60_000)
+  await running
+  expect(w.toasts.at(-1)).toMatch(/^ninja finished after 1m 0[0-9]s$/)
+})
+
+test('a percentage and ffmpeg time= are read too', async ($, on) => {
+  const w = world(on, { runMs: 60_000 })
+  await start($)
+  const running = bash($, 'ffmpeg -i in.mov out.mp4')
+  await w.clock.advance(1000)
+  w.write('  Duration: 00:02:00.00, start: 0\nframe= 100 fps=30 time=00:00:30.00 bitrate=1\n')
+  await w.clock.advance(4000)
+  expect(await bandText($)).toMatch(/left \(from its output\)/)
+  await w.clock.advance(60_000)
+  await running
+})
+
+test('a cargo build is estimated by crates on its first run', async ($, on) => {
+  const w = world(on, { runMs: 60_000 })
+  w.tree.stdout = ['a v1', 'b v1', 'c v1', 'd v1', 'e v1', 'f v1', 'g v1', 'h v1', 'app v0.1 (/repo)', 'lib v0.1 (/repo/lib)'].join('\n')
+  await start($)
+  const running = bash($, 'cargo build --release')
+  await w.clock.advance(1000)
+  w.write('   Compiling a v1\n   Compiling b v1\n')
+  await w.clock.advance(4000)
+  expect(w.calls.cargoTree).toBe(1)
+  expect(await bandText($)).toMatch(/left \(by crates\)/)
+  expect(w.calls.model).toBe(0)
+  await w.clock.advance(60_000)
+  await running
+})
+
+test('a first run with nothing to go on asks for a rough guess, once', async ($, on) => {
+  const w = world(on, { runMs: 120_000 })
+  await start($)
+  const running = bash($, 'python3 train.py --epochs 3')
+  await w.clock.advance(2000)
+  expect(await bandText($)).toBe('')
+  await w.clock.advance(4000)
+  expect(await bandText($)).toMatch(/estimating/)
+  expect(w.calls.model).toBe(0)
+  await w.clock.advance(3000)
+  expect(w.calls.model).toBe(1)
+  expect(await bandText($)).toMatch(/left \(rough guess\)/)
+  await w.clock.advance(5000)
+  expect(w.calls.model).toBe(1)
+  await w.clock.advance(120_000)
+  await running
+})
+
+test('a variant of an earlier command uses its time', async ($, on) => {
+  const w = world(on, {
+    runMs: 120_000,
+    history: { 'family:cargo build@/repo': [{ bytes: 0, ms: 100_000 }] },
+  })
+  await start($)
+  const running = bash($, 'cargo build --release --target-dir /new')
+  await w.clock.advance(50_000)
+  const text = await bandText($)
+  expect(text).toMatch(/50s left \(from past runs\)/)
+  expect(w.calls.model).toBe(0)
+  await w.clock.advance(120_000)
+  await running
+})
+
+test('servers, watchers and quick commands get no bar', async ($, on) => {
+  const w = world(on, { runMs: 1000 })
+  await start($)
+  for (const command of ['cargo run --release', 'npm run dev', 'tail -f app.log', 'vite', 'git status']) {
+    const running = bash($, command)
+    await w.clock.advance(1500)
+    await running
+    expect(await bandText($)).toBe('')
+  }
+  expect(w.toasts).toEqual([])
+})
+
+test('the label is the description, else the program doing the work', async ($, on) => {
+  const w = world(on, { runMs: 30_000 })
+  await start($)
+  for (const [command, label, description] of [
+    ['cd /repo && RUSTUP_TOOLCHAIN=stable cargo test --locked', 'cargo test', undefined],
+    ['npm install', 'npm install', undefined],
+    ['git clone https://example.com/x.git', 'git clone', undefined],
+    ['python3 scripts/fetch.py', 'python3', undefined],
+    ['bash scripts/package_app.sh out', 'package_app.sh', undefined],
+    [
+      'set -e\nOUT=~/x; mkdir -p "$OUT"\npython3 scripts/fetch_deps.py\n# don\'t skip\nrustup run stable env RUSTFLAGS="a=b" scripts/package_app.sh "$OUT/App.app"\necho \'ok\'',
+      'package_app.sh',
+      undefined,
+    ],
+    ['make all', 'Build the test bundle', 'Build the test bundle'],
+  ] as const) {
+    const running = bash($, command, description ? { description } : {})
+    await w.clock.advance(30_000)
+    await running
+    expect(w.toasts.at(-1)).toBe(`${label} finished after 30s`)
+  }
+})
+
+test('a background command shows until its notification ends it', async ($, on) => {
+  const w = world(on, {
+    answer: () => ({
+      result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 't1', backgroundOutputPath: `${TASKS}/t1.output` },
+    }),
+  })
+  await start($)
+  await bash($, 'cargo build --release', { run_in_background: true })
+  await w.clock.advance(5000)
+  expect(await bandText($)).toMatch(/cargo build|estimating|left/)
+
+  await $.session.append({
+    message: { type: 'user', content: [{ type: 'text', text: 'see task t1 <status>completed</status>' }] },
+  } as never)
+  expect(await bandText($)).not.toMatch(/done/)
+
+  await w.clock.advance(15_000)
+  await $.session.append({
+    message: {
+      type: 'user',
+      content: [{ type: 'text', text: '<task-notification>\n<task-id>t1</task-id>\n<status>completed</status>\n</task-notification>' }],
+    },
+  } as never)
+  expect(await bandText($)).toMatch(/done/)
+  expect(w.toasts.at(-1)).toBe('cargo build finished after 20s')
+})
+
+test('a failed and an interrupted command say so', async ($, on) => {
+  let answer: unknown = { isError: true, result: 'Exit code 101\nerror: aborting due to 2 previous errors' }
+  const w = world(on, { runMs: 30_000, answer: () => answer })
+  await start($)
+
+  let running = bash($, 'make all')
+  await w.clock.advance(30_000)
+  await running
+  expect(w.toasts.at(-1)).toBe('make failed after 30s')
+
+  answer = { isError: true, result: 'Interrupted by user' }
+  running = bash($, 'make all')
+  await w.clock.advance(30_000)
+  await running
+  expect(w.toasts.at(-1)).toBe('make was stopped after 30s')
+})
+
+test('numbers that are not progress are not read as progress', async ($, on) => {
+  const w = world(on, { runMs: 60_000 })
+  await start($)
+  const running = bash($, 'python3 report.py')
+  await w.clock.advance(1000)
+  w.write('Build started on 12/17\nCoverage: 83.2%\nCPU 45% MEM 12%\n1 of 3 retries failed\n100% of tests passed\n')
+  await w.clock.advance(4000)
+  expect(await bandText($)).not.toMatch(/from its output/)
+  w.write('[ 30%] Building CXX object a.o\n')
+  await w.clock.advance(1000)
+  expect(await bandText($)).toMatch(/left \(from its output\)/)
+  await w.clock.advance(60_000)
+  await running
+})
+
+test('two commands started together never read one file', async ($, on) => {
+  const w = world(on, { runMs: 60_000 })
+  await start($)
+  const first = bash($, 'ninja -C a')
+  const second = bash($, 'ninja -C b')
+  await w.clock.advance(100)
+  w.write('[12/48] Building CXX object foo.o\n')
+  await w.clock.advance(5000)
+  expect(await bandText($)).not.toMatch(/from its output/)
+  await w.clock.advance(60_000)
+  await Promise.all([first, second])
+})
+
+test('more servers and followers are left alone; a cargo run with arguments is not', async ($, on) => {
+  const w = world(on, { runMs: 30_000 })
+  await start($)
+  for (const command of [
+    'npx vite',
+    'python manage.py runserver',
+    'docker compose up',
+    'kubectl logs -f pod/x',
+    'uvicorn app:app --reload',
+    'jest --watchAll',
+  ]) {
+    const running = bash($, command)
+    await w.clock.advance(30_000)
+    await running
+  }
+  expect(w.toasts).toEqual([])
+  const render = bash($, 'cargo run --release -p cli -- render scene.json')
+  await w.clock.advance(30_000)
+  await render
+  expect(w.toasts).toEqual(['cargo run finished after 30s'])
+})
+
+for (const line of [
+  '        PASS [   0.012s] (12/340) core::graph tests::connect',
+  '  3/120 Test   #3: smoke_render ....   Passed    0.10 sec',
+  '#7 [builder 3/10] RUN cargo build --release',
+  '<===========--> 45% EXECUTING [12s]',
+  'Fra:1 Mem:120M | Time:00:03.12 | Sample 12/128',
+]) {
+  test(`progress is read from: ${line.trim().slice(0, 40)}`, async ($, on) => {
+    const w = world(on, { runMs: 60_000 })
+    await start($)
+    const running = bash($, 'tool --run')
+    await w.clock.advance(1000)
+    w.write(`${line}\n`)
+    await w.clock.advance(4000)
+    expect(await bandText($)).toMatch(/from its output/)
+    await w.clock.advance(60_000)
+    await running
+  })
+}
+
+test('a bare date line is not progress; journalctl -f and npm test --watch=false are told apart', async ($, on) => {
+  const w = world(on, { runMs: 30_000 })
+  await start($)
+  const running = bash($, 'python3 report.py')
+  await w.clock.advance(1000)
+  w.write('12/17\n')
+  await w.clock.advance(4000)
+  expect(await bandText($)).not.toMatch(/from its output/)
+  await w.clock.advance(30_000)
+  await running
+
+  const before = w.toasts.length
+  const follow = bash($, 'journalctl -f')
+  await w.clock.advance(30_000)
+  await follow
+  expect(w.toasts.length).toBe(before)
+  const tests = bash($, 'npm test -- --watch=false')
+  await w.clock.advance(30_000)
+  await tests
+  expect(w.toasts.at(-1)).toBe('npm test finished after 30s')
+})
+
+test('a pipe ends a command: tsc piped to wc -w is not a watcher', async ($, on) => {
+  const w = world(on, { runMs: 30_000 })
+  await start($)
+  const running = bash($, 'tsc --noEmit | wc -w')
+  await w.clock.advance(30_000)
+  await running
+  expect(w.toasts.at(-1)).toBe('tsc finished after 30s')
+})
+
+test('a multi-platform buildkit step is read', async ($, on) => {
+  const w = world(on, { runMs: 60_000 })
+  await start($)
+  const running = bash($, 'docker buildx build --platform linux/amd64,linux/arm64 .')
+  await w.clock.advance(1000)
+  w.write('#7 [linux/amd64 builder 3/10] RUN cargo build --release\n')
+  await w.clock.advance(4000)
+  expect(await bandText($)).toMatch(/from its output/)
+  await w.clock.advance(60_000)
+  await running
+})
+
+test('a line that only mentions a sample count is not progress', async ($, on) => {
+  const w = world(on, { runMs: 60_000 })
+  await start($)
+  const running = bash($, 'python3 clean.py')
+  await w.clock.advance(1000)
+  w.write('Sample 1/2 rows dropped\n')
+  await w.clock.advance(4000)
+  expect(await bandText($)).not.toMatch(/from its output/)
+  await w.clock.advance(60_000)
+  await running
+})
+
+test('with modelGuess off, a first run asks no model', { options: { modelGuess: false } }, async ($, on) => {
+  const w = world(on, { runMs: 60_000 })
+  await start($)
+  const running = bash($, 'python3 train.py')
+  await w.clock.advance(20_000)
+  expect(w.calls.model).toBe(0)
+  // Nothing more can come, so the bar shows the time alone, not "estimating…".
+  expect(await bandText($)).not.toMatch(/estimating/)
+  await w.clock.advance(60_000)
+  await running
+})
+
+test('progress a tool printed stays while the lines after it say nothing new', async ($, on) => {
+  const w = world(on, { runMs: 120_000 })
+  await start($)
+  const running = bash($, 'docker build .')
+  await w.clock.advance(1000)
+  w.write('Step 4/12 : RUN npm install\n')
+  await w.clock.advance(2000)
+  w.write('npm warn deprecated something@1.0.0\n')
+  await w.clock.advance(3000)
+  expect(await bandText($)).toMatch(/left \(from its output\)/)
+  await w.clock.advance(120_000)
+  await running
+})
+
+test('at 100% printed, the bar says finishing, not late', async ($, on) => {
+  const w = world(on, { runMs: 60_000 })
+  await start($)
+  const running = bash($, 'cmake --build build')
+  await w.clock.advance(1000)
+  w.write('[100%] Linking CXX executable app\n')
+  await w.clock.advance(4000)
+  const text = await bandText($)
+  expect(text).toMatch(/finishing/)
+  expect(text).not.toMatch(/longer than expected/)
+  await w.clock.advance(60_000)
+  await running
+})
+
+test('a failed guess leaves the time, not "estimating…" forever', async ($, on) => {
+  const w = world(on, { runMs: 60_000 })
+  w.model.fails = true
+  await start($)
+  const running = bash($, 'python3 train.py')
+  await w.clock.advance(12_000)
+  expect(w.calls.model).toBe(1)
+  expect(await bandText($)).not.toMatch(/estimating/)
+  await w.clock.advance(60_000)
+  await running
+})
+
+test('a hidden bar asks no model', async ($, on) => {
+  const w = world(on, { runMs: 60_000 })
+  await start($)
+  const running = bash($, 'python3 train.py')
+  await w.clock.advance(4000)
+  const ui = await $.ui.mount(band('terminal'))
+  const hide = await ui.find({ type: 'Button' })
+  expect(hide?.key).toBeTruthy()
+  await ui.press({ key: hide?.key ?? '' })
+  await ui.unmount()
+  await w.clock.advance(20_000)
+  expect(w.calls.model).toBe(0)
+  await w.clock.advance(60_000)
+  await running
+})
+
+test('the same command in another folder has its own history', async ($, on) => {
+  const w = world(on, { runMs: 60_000, history: { 'make@/elsewhere': [{ bytes: 0, ms: 6000 }] } })
+  await start($)
+  const running = bash($, 'make')
+  await w.clock.advance(20_000)
+  expect(await bandText($)).not.toMatch(/longer than expected/)
+  await w.clock.advance(60_000)
+  await running
+})
+
+test('a cargo build of one package counts that package', async ($, on) => {
+  const w = world(on, { runMs: 30_000 })
+  w.tree.stdout = 'a v1\nb v1\ncli v0.1 (/repo/cli)'
+  await start($)
+  const running = bash($, 'cargo build -p cli')
+  await w.clock.advance(1000)
+  w.write('   Checking a v1\n')
+  await w.clock.advance(3000)
+  expect(w.calls.treeArgs.at(-1)).toContain('cli')
+  expect(w.calls.treeArgs.at(-1)).not.toContain('--workspace')
+  await w.clock.advance(30_000)
+  await running
+})
+
+test('only engine rows end a background task, one notification at a time', async ($, on) => {
+  const w = world(on, {
+    answer: () => ({
+      result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 't1', backgroundOutputPath: `${TASKS}/t1.output` },
+    }),
+  })
+  await start($)
+  await bash($, 'cargo build --release', { run_in_background: true })
+  await w.clock.advance(25_000)
+  await $.session.append({
+    message: { type: 'assistant', content: [{ type: 'text', text: '<task-notification><task-id>t1</task-id><status>completed</status></task-notification>' }] },
+  } as never)
+  expect(await bandText($)).not.toMatch(/done/)
+  await $.session.append({
+    message: {
+      type: 'user',
+      content: [{ type: 'text', text: '<task-notification><task-id>t9</task-id></task-notification>\n<task-notification><task-id> t1 </task-id><status>completed</status></task-notification>' }],
+    },
+  } as never)
+  expect(await bandText($)).toMatch(/done/)
+  expect(w.toasts.filter(t => /finished/.test(t))).toHaveLength(1)
+})
+
+test('commands are read as a shell reads them', async ($, on) => {
+  const w = world(on, { runMs: 30_000 })
+  await start($)
+  for (const [command, label] of [
+    ['bash -c "cargo build --release"', 'cargo build'],
+    ['nice -n 10 cargo test', 'cargo test'],
+    ['git -C sub clone https://example.com/x.git', 'git clone'],
+    ['cat <<EOF > notes.txt && python3 fetch.py\nnpm run dev\nEOF', 'cat'],
+    ['tsc --watch=false', 'tsc'],
+    ['make run-tests', 'make'],
+    ['npm run dev:build', 'npm run dev:build'],
+    ['docker compose up --detach --build', 'docker compose'],
+    ['tsc --noEmit\ngrep -w foo bar.txt', 'tsc'],
+  ] as const) {
+    const before = w.toasts.length
+    const running = bash($, command)
+    await w.clock.advance(30_000)
+    await running
+    expect([command, w.toasts.length]).toEqual([command, before + 1])
+    expect(w.toasts.at(-1)).toBe(`${label} finished after 30s`)
+  }
+  for (const command of ['tail -n 20 -f app.log', 'kubectl logs --follow pod/x', 'vite --port 5173', 'cargo +nightly run', 'nohup npm run dev', 'cat <<\\EOF\nhi\nEOF\nnpm run dev']) {
+    const before = w.toasts.length
+    const running = bash($, command)
+    await w.clock.advance(30_000)
+    await running
+    expect([command, w.toasts.length]).toEqual([command, before])
+  }
+})
+
+for (const [line, isProgress] of [
+  ['━━━━━━━━━━ 0.6/1.2 GB 45.0 MB/s', true],
+  ['   Checking [=====>    ] 120/254', true],
+  ['\x1b(B[12/48] Building foo.o', true],
+  ['file.tar.gz 45%[=====>       ] 12.3M 1.2MB/s', true],
+  ['Coverage: 83.2% | 120 lines', false],
+  ['CPU: 45% | MEM: 12%', false],
+  ['[05/2026] Syncing index', false],
+  ['[INFO 1/2] Starting worker', false],
+] as const) {
+  test(`${isProgress ? 'reads' : 'ignores'}: ${JSON.stringify(line).slice(1, 40)}`, async ($, on) => {
+    const w = world(on, { runMs: 60_000 })
+    await start($)
+    const running = bash($, 'tool --run')
+    await w.clock.advance(1000)
+    w.write(`${line}\n`)
+    await w.clock.advance(4000)
+    const text = await bandText($)
+    if (isProgress) expect(text).toMatch(/from its output/)
+    else expect(text).not.toMatch(/from its output/)
+    await w.clock.advance(60_000)
+    await running
+  })
+}
+
+test('a finished run is remembered and estimates the next one', async ($, on) => {
+  const w = world(on, { runMs: 30_000 })
+  await start($)
+  let running = bash($, 'make all')
+  await w.clock.advance(30_000)
+  await running
+  running = bash($, 'make all')
+  await w.clock.advance(10_000)
+  expect(await bandText($)).toMatch(/20s left \(from past runs\)/)
+  await w.clock.advance(30_000)
+  await running
+})
+
+test('servers behind workspace flags, prefixes and other tools get no bar; installs do', async ($, on) => {
+  const w = world(on, { runMs: 30_000 })
+  await start($)
+  for (const command of [
+    'npm --prefix web run dev',
+    'npm -w web run dev',
+    'pnpm --filter web dev',
+    'yarn workspace web dev',
+    'sudo -u bob npm run dev',
+    'timeout 600 npm run dev',
+    'deno task dev',
+    'webpack serve',
+    'ng serve',
+    'dotnet watch run',
+    'cat <<< "hi"\nnpm run dev',
+    'echo $((1<<3))\nnpm run dev',
+  ]) {
+    const before = w.toasts.length
+    const running = bash($, command)
+    await w.clock.advance(30_000)
+    await running
+    expect([command, w.toasts.length]).toEqual([command, before])
+  }
+  for (const [command, label] of [
+    ['yarn add serve', 'yarn add'],
+    ['grep -rn -- --watch src', 'grep'],
+    ['npm --prefix web run build', 'npm run build'],
+    ['sh -c "$CMD"', 'command'],
+  ] as const) {
+    const running = bash($, command)
+    await w.clock.advance(30_000)
+    await running
+    expect(w.toasts.at(-1)).toBe(`${label} finished after 30s`)
+  }
+})
+
+for (const [line, isProgress] of [
+  ['#7 [ 3/10] RUN make', true],
+  ['━━━━━━━━━━ 512.0 kB/1.2 MB 2.1 MB/s', true],
+  ['Step 2/2026 of the import', false],
+  ['step 1/2 done', false],
+] as const) {
+  test(`${isProgress ? 'reads' : 'ignores'} too: ${line.slice(0, 40)}`, async ($, on) => {
+    const w = world(on, { runMs: 60_000 })
+    await start($)
+    const running = bash($, 'tool --run')
+    await w.clock.advance(1000)
+    w.write(`${line}\n`)
+    await w.clock.advance(4000)
+    const text = await bandText($)
+    if (isProgress) expect(text).toMatch(/from its output/)
+    else expect(text).not.toMatch(/from its output/)
+    await w.clock.advance(60_000)
+    await running
+  })
+}
+
+test('a count stays through a long silent step', async ($, on) => {
+  const w = world(on, { runMs: 180_000 })
+  await start($)
+  const running = bash($, 'ninja -C build')
+  await w.clock.advance(1000)
+  w.write('[48/48] Linking CXX executable app\n')
+  await w.clock.advance(90_000)
+  expect(await bandText($)).toMatch(/finishing/)
+  expect(w.calls.model).toBe(0)
+  await w.clock.advance(180_000)
+  await running
+})
+
+test('a background agent started with a command keeps its file from being claimed', async ($, on) => {
+  const w = world(on, { runMs: 60_000 })
+  await start($)
+  const agent = $.tool.call({ tool: 'Agent', prompt: 'look', description: 'look', run_in_background: true } as Any).catch(() => undefined)
+  const running = bash($, 'make all')
+  await w.clock.advance(200)
+  w.write('[12/48] agent line\n')
+  await w.clock.advance(5000)
+  expect(await bandText($)).not.toMatch(/from its output/)
+  await w.clock.advance(60_000)
+  await Promise.all([running, agent])
+})
+
+test('git dependencies are not counted as the project\'s own crates', async ($, on) => {
+  const w = world(on, { runMs: 30_000 })
+  w.tree.stdout = ['a v1', 'b v1', 'gitdep v0.3 (https://github.com/x/gitdep#abc)', 'app v0.1 (/repo)'].join('\n')
+  await start($)
+  const running = bash($, 'cargo build')
+  await w.clock.advance(1000)
+  w.write('   Compiling app v0.1 (/repo)\n')
+  await w.clock.advance(4000)
+  // Only the project's own crate is being rebuilt: 1 of 1, so half done at
+  // 5s means ~5s left (counting the git crate as local would say ~15s).
+  expect(await bandText($)).toMatch(/~5s left \(by crates\)/)
+  await w.clock.advance(30_000)
+  await running
+})
+
+test('finite package scripts that only mention dev or start keep their bar', async ($, on) => {
+  const w = world(on, { runMs: 30_000 })
+  await start($)
+  for (const command of ['npm run deploy -- --env dev', 'yarn deploy --stage dev', 'npm run build -- --mode dev', 'npm test dev', 'npm update dev']) {
+    const before = w.toasts.length
+    const running = bash($, command)
+    await w.clock.advance(30_000)
+    await running
+    expect([command, w.toasts.length]).toEqual([command, before + 1])
+  }
+  for (const command of ['npm run dev -- --mode ci', 'pnpm --filter x dev', 'nice -n 10 npm run dev', 'env -u X npm run dev', 'timeout -s KILL 60 npm run dev', '((x = 1<<3))\nnpm run dev']) {
+    const before = w.toasts.length
+    const running = bash($, command)
+    await w.clock.advance(30_000)
+    await running
+    expect([command, w.toasts.length]).toEqual([command, before])
+  }
+})
+
+test("an earlier step's 100% gives way once more output follows", async ($, on) => {
+  const w = world(on, { runMs: 120_000, history: { 'family:git pull@/repo': [{ bytes: 0, ms: 100_000 }] } })
+  await start($)
+  const running = bash($, 'git pull && make')
+  await w.clock.advance(1000)
+  w.write('Resolving deltas: 100% (12/12), done.\n')
+  await w.clock.advance(5000)
+  expect(await bandText($)).toMatch(/finishing/)
+  for (let i = 0; i < 8; i++) {
+    w.write(`cc -c file${i}.c\n`)
+    await w.clock.advance(5000)
+  }
+  expect(await bandText($)).not.toMatch(/finishing/)
+  await w.clock.advance(120_000)
+  await running
+})
+
+test('the energy bar draws amber cells, and the plain style a standard bar', async ($, on) => {
+  const w = world(on, { runMs: 60_000 })
+  await start($)
+  const running = bash($, 'ninja -C build')
+  await w.clock.advance(1000)
+  w.write('[24/48] Building CXX object foo.o\n')
+  await w.clock.advance(4000)
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount(band(surface))
+    expect(await ui.find({ type: 'Text', text: /█/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /^50%$/ })).toBeTruthy()
+    await ui.unmount()
+  }
+  await w.clock.advance(60_000)
+  await running
+})
+
+test('the plain style draws a standard bar', { options: { style: 'plain' } }, async ($, on) => {
+  const w = world(on, { runMs: 60_000 })
+  await start($)
+  const running = bash($, 'ninja -C build')
+  await w.clock.advance(1000)
+  w.write('[24/48] Building CXX object foo.o\n')
+  await w.clock.advance(4000)
+  const ui = await $.ui.mount(band('terminal'))
+  expect(await ui.find({ type: 'Text', text: /█/ })).toBeFalsy()
+  await ui.unmount()
+  await w.clock.advance(60_000)
+  await running
+})
+
+test('past its usual time, a bar stops claiming a share and says the usual time', async ($, on) => {
+  const w = world(on, { runMs: 120_000, history: { 'family:make@/repo': [{ bytes: 0, ms: 40_000 }] } })
+  await start($)
+  const running = bash($, 'make release')
+  await w.clock.advance(60_000)
+  const ui = await $.ui.mount(band('terminal'))
+  expect(await ui.find({ type: 'Text', text: /past its usual ~40s \(from past runs\)/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /^99%$/ })).toBeFalsy()
+  await ui.unmount()
+  await w.clock.advance(120_000)
+  await running
+})

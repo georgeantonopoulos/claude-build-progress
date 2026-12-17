@@ -1,0 +1,14 @@
+{
+  "name": "claude-build-progress",
+  "description": "build-progress: a progress bar for long shell commands in Claude Code.",
+  "owner": {
+    "name": "georgeantonopoulos"
+  },
+  "plugins": [
+    {
+      "name": "build-progress",
+      "source": "./",
+      "description": "A progress bar above the prompt for any long shell command Claude runs, with an estimate of the time left."
+    }
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "name": "build-progress",
+  "version": "0.1.0",
+  "description": "A progress bar above the prompt for any long shell command Claude runs, with an estimate of the time left: read from the tool's own output, past runs, cargo's crate count, or a one-off model guess.",
+  "author": {
+    "name": "georgeantonopoulos",
+    "url": "https://github.com/georgeantonopoulos"
+  },
+  "homepage": "https://github.com/georgeantonopoulos/claude-build-progress",
+  "repository": "https://github.com/georgeantonopoulos/claude-build-progress",
+  "license": "MIT",
+  "keywords": [
+    "progress",
+    "build",
+    "eta",
+    "terminal",
+    "statusline"
+  ],
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "modelGuess": {
+      "type": "boolean",
+      "title": "Guess first runs with a model",
+      "description": "When a command has no progress in its output and has not run before, ask Haiku once, after 8 seconds, how long it should take. The command is redacted for credentials first, and the call runs on your own account. Off: such a bar shows the elapsed time until it ends.",
+      "default": true
+    },
+    "style": {
+      "type": "string",
+      "title": "Bar style",
+      "description": "energy: amber energy flowing through the bar, with sparks at its head and a glow on desktop. plain: Claude Code's own progress bar, still.",
+      "default": "energy",
+      "options": [
+        "energy",
+        "plain"
+      ]
+    }
+  }
+}

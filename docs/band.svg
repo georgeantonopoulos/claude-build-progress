@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="330" viewBox="0 0 960 330" role="img" aria-label="Illustration: three amber energy bars above the Claude Code prompt">
+  <title>build-progress: amber energy bars above the Claude Code prompt (illustration)</title>
+  <defs><filter id="glow" x="-20%" y="-200%" width="140%" height="500%"><feGaussianBlur stdDeviation="4"/></filter></defs>
+  <style>
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 15px; }
+    .dim { fill: #8c857b; }
+    .text { fill: #e9e3da; }
+    .label { fill: #f2ede6; font-weight: 600; }
+    .val { fill: #ffbe38; font-weight: 600; }
+    .btn { fill: #e9e3da; font-weight: 600; }
+  </style>
+  <rect x="0" y="0" width="960" height="330" rx="14" fill="#1c1b19"/>
+  <rect x="0" y="0" width="960" height="36" rx="14" fill="#2a2825"/>
+  <rect x="0" y="22" width="960" height="14" fill="#2a2825"/>
+  <circle cx="22" cy="18" r="6" fill="#ff5f57"/>
+  <circle cx="42" cy="18" r="6" fill="#febc2e"/>
+  <circle cx="62" cy="18" r="6" fill="#28c840"/>
+  <text x="480" y="23" text-anchor="middle" class="mono dim">claude</text>
+  <text x="28" y="72" class="mono dim">⏺ Bash(cargo build --release)</text>
+  <text x="28" y="94" class="mono dim">  ⎿  Running in the background (↓ to manage)</text>
+
+  <text x="28" y="136" class="mono label">Build the release binary</text>
+  <rect x="262" y="130" width="220" height="2" rx="1" fill="#33260f"/>
+  <rect x="262" y="124" width="157.1" height="14" rx="3" fill="#ff9a1a" opacity="0.45" filter="url(#glow)"/>
+  <rect x="262.0" y="124" width="8.3" height="14" fill="#d57b0a"/>
+  <rect x="269.9" y="124" width="8.3" height="14" fill="#9d4f07"/>
+  <rect x="277.7" y="124" width="8.3" height="14" fill="#b86208"/>
+  <rect x="285.6" y="124" width="8.3" height="14" fill="#ee910b"/>
+  <rect x="293.4" y="124" width="8.3" height="14" fill="#f29710"/>
+  <rect x="301.3" y="124" width="8.3" height="14" fill="#f9ac25"/>
+  <rect x="309.1" y="124" width="8.3" height="14" fill="#f39c15"/>
+  <rect x="317.0" y="124" width="8.3" height="14" fill="#b45f08"/>
+  <rect x="324.9" y="124" width="8.3" height="14" fill="#b35f08"/>
+  <rect x="332.7" y="124" width="8.3" height="14" fill="#c16b08"/>
+  <rect x="340.6" y="124" width="8.3" height="14" fill="#d07709"/>
+  <rect x="348.4" y="124" width="8.3" height="14" fill="#f9ad26"/>
+  <rect x="356.3" y="124" width="8.3" height="14" fill="#fab029"/>
+  <rect x="364.1" y="124" width="8.3" height="14" fill="#e6890a"/>
+  <rect x="372.0" y="124" width="8.3" height="14" fill="#db800a"/>
+  <rect x="379.9" y="124" width="8.3" height="14" fill="#bc6608"/>
+  <rect x="387.7" y="124" width="8.3" height="14" fill="#be6808"/>
+  <rect x="395.6" y="124" width="8.3" height="14" fill="#f9ac26"/>
+  <rect x="403.4" y="124" width="8.3" height="14" fill="#ffce64"/>
+  <rect x="411.3" y="124" width="8.3" height="14" fill="#ffe6a9"/>
+  <rect x="419.1" y="124" width="4.7" height="14" fill="#f8a821" opacity="0.8"/>
+  <rect x="427.0" y="127" width="3.9" height="8" fill="#c56d09" opacity="0.6"/>
+  <text x="494" y="136" class="mono val">72%</text>
+  <text x="534" y="136" class="mono dim">1m 04s · ~25s left (by crates)</text>
+  <rect x="878" y="121" width="58" height="22" rx="5" fill="none" stroke="#8c857b"/>
+  <text x="907" y="137" text-anchor="middle" class="mono btn">Hide</text>
+  <text x="28" y="160" class="mono dim">   Compiling serde_json v1.0.128</text>
+
+  <text x="28" y="196" class="mono label">pip install</text>
+  <rect x="262" y="190" width="220" height="2" rx="1" fill="#33260f"/>
+  <circle cx="423.1" cy="191" r="1.3" fill="#a85507"/>
+  <rect x="262" y="184" width="86.4" height="14" rx="3" fill="#ff9a1a" opacity="0.45" filter="url(#glow)"/>
+  <rect x="262.0" y="184" width="8.3" height="14" fill="#ca7209"/>
+  <rect x="269.9" y="184" width="8.3" height="14" fill="#e5890a"/>
+  <rect x="277.7" y="184" width="8.3" height="14" fill="#f39c15"/>
+  <rect x="285.6" y="184" width="8.3" height="14" fill="#fdb731"/>
+  <rect x="293.4" y="184" width="8.3" height="14" fill="#ee900b"/>
+  <rect x="301.3" y="184" width="8.3" height="14" fill="#bf6808"/>
+  <rect x="309.1" y="184" width="8.3" height="14" fill="#ca7209"/>
+  <rect x="317.0" y="184" width="8.3" height="14" fill="#c97109"/>
+  <rect x="324.9" y="184" width="8.3" height="14" fill="#f49d17"/>
+  <rect x="332.7" y="184" width="8.3" height="14" fill="#ffe19a"/>
+  <rect x="340.6" y="184" width="8.3" height="14" fill="#ffe7ac"/>
+  <rect x="348.4" y="184" width="4.7" height="14" fill="#f8a821" opacity="0.8"/>
+  <rect x="356.3" y="187" width="3.9" height="8" fill="#c56d09" opacity="0.6"/>
+  <text x="494" y="196" class="mono val">41%</text>
+  <text x="534" y="196" class="mono dim">12s · ~17s left (from its output)</text>
+  <rect x="878" y="181" width="58" height="22" rx="5" fill="none" stroke="#8c857b"/>
+  <text x="907" y="197" text-anchor="middle" class="mono btn">Hide</text>
+
+  <text x="28" y="232" class="mono label">Run the test suite</text>
+  <rect x="262" y="220" width="220.0" height="14" rx="3" fill="#ff9a1a" opacity="0.45" filter="url(#glow)"/>
+  <rect x="262.0" y="220" width="8.3" height="14" fill="#f29610"/>
+  <rect x="269.9" y="220" width="8.3" height="14" fill="#f6a31d"/>
+  <rect x="277.7" y="220" width="8.3" height="14" fill="#faaf29"/>
+  <rect x="285.6" y="220" width="8.3" height="14" fill="#fdb832"/>
+  <rect x="293.4" y="220" width="8.3" height="14" fill="#ffbd37"/>
+  <rect x="301.3" y="220" width="8.3" height="14" fill="#ffbe38"/>
+  <rect x="309.1" y="220" width="8.3" height="14" fill="#feba34"/>
+  <rect x="317.0" y="220" width="8.3" height="14" fill="#fbb32d"/>
+  <rect x="324.9" y="220" width="8.3" height="14" fill="#f8a922"/>
+  <rect x="332.7" y="220" width="8.3" height="14" fill="#f39c15"/>
+  <rect x="340.6" y="220" width="8.3" height="14" fill="#ec8f0b"/>
+  <rect x="348.4" y="220" width="8.3" height="14" fill="#dc810a"/>
+  <rect x="356.3" y="220" width="8.3" height="14" fill="#cf7609"/>
+  <rect x="364.1" y="220" width="8.3" height="14" fill="#c66e09"/>
+  <rect x="372.0" y="220" width="8.3" height="14" fill="#c26b08"/>
+  <rect x="379.9" y="220" width="8.3" height="14" fill="#c46d09"/>
+  <rect x="387.7" y="220" width="8.3" height="14" fill="#cc7309"/>
+  <rect x="395.6" y="220" width="8.3" height="14" fill="#d87d0a"/>
+  <rect x="403.4" y="220" width="8.3" height="14" fill="#e78b0b"/>
+  <rect x="411.3" y="220" width="8.3" height="14" fill="#f29812"/>
+  <rect x="419.1" y="220" width="8.3" height="14" fill="#f7a51f"/>
+  <rect x="427.0" y="220" width="8.3" height="14" fill="#fab02a"/>
+  <rect x="434.9" y="220" width="8.3" height="14" fill="#fdb933"/>
+  <rect x="442.7" y="220" width="8.3" height="14" fill="#ffbd37"/>
+  <rect x="450.6" y="220" width="8.3" height="14" fill="#ffbe38"/>
+  <rect x="458.4" y="220" width="8.3" height="14" fill="#fdba33"/>
+  <rect x="466.3" y="220" width="8.3" height="14" fill="#fbb22b"/>
+  <rect x="474.1" y="220" width="8.3" height="14" fill="#f7a720"/>
+  <text x="494" y="232" class="mono val">done</text>
+  <text x="544" y="232" class="mono dim">in 48s</text>
+
+  <line x1="20" y1="262" x2="940" y2="262" stroke="#3a3732"/>
+  <text x="28" y="290" class="mono text">&gt; <tspan fill="#e9e3da">▍</tspan></text>
+  <line x1="20" y1="306" x2="940" y2="306" stroke="#3a3732"/>
+</svg>
