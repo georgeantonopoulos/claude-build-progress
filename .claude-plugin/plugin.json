@@ -16,9 +16,6 @@
     "terminal",
     "statusline"
   ],
-  "network": {
-    "hosts": []
-  },
   "types": "./types/index.d.ts",
   "userConfig": {
     "modelGuess": {

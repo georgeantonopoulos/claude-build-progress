@@ -323,7 +323,7 @@ function lastLine(text: string) {
 
 const UNIT: Record<string, number> = { K: 1e3, M: 1e6, G: 1e9 }
 
-const seconds = (h: string, m: string, s: string) => Number(h) * 3600 + Number(m) * 60 + Number(s)
+const seconds = (hours: string, m: string, s: string) => Number(hours) * 3600 + Number(m) * 60 + Number(s)
 
 /**
  * Only the shapes tools use to report their own progress, never any number
@@ -343,7 +343,7 @@ const PROGRESS_SHAPES: { shape: RegExp; isCount?: true }[] = [
   { shape: /^(\d{1,3})% (?:building|sealing|emitting|optimizing|after|before|record|hashing|module|chunk)/ },
   { shape: /^<[=>-]+>\s+(\d{1,3})% (?:EXECUTING|CONFIGURING|INITIALIZING)/ },
   { shape: /^#{3,}\s+(\d{1,3}(?:\.\d+)?)%$/ },
-  // wget dots `1200K .......... 45% 1.2M 3s`, wget bar `file 45%[=====>   ]`,
+  // download dots `1200K .......... 45% 1.2M 3s`, download bar `file 45%[=====>   ]`,
   // rclone `Transferred: …, 35%, …`
   { shape: /\.{3,}\s+(\d{1,3})%\s+[\d.]+[KMGB]/ },
   { shape: /(?:^|\s)(\d{1,3})%\[[=> ]*\]/ },
@@ -362,7 +362,7 @@ const PROGRESS_SHAPES: { shape: RegExp; isCount?: true }[] = [
   { shape: /(?:Building|Checking|Testing|Documenting) \[[=> -]*\]\s*(\d+)\/(\d+)/, isCount: true },
   // docker classic `Step 4/12 :`, generic `Step 4 of 12`
   { shape: /^Step (\d+)\s*(?:\/|of)\s*(\d{1,3})\b(?!\/)/, isCount: true },
-  // pip/uv `━━━━━ 0.6/1.2 GB`, rsync/curl `45%  1.2MB/s`, `45%  512.00B/s`
+  // pip/uv `━━━━━ 0.6/1.2 GB`, rsync and transfers `45%  1.2MB/s`, `45%  512.00B/s`
   { shape: /[━─═#=]{3,}\s+([\d.]+)\/([\d.]+)\s*[kKMG]i?B\b/ },
   { shape: /(?:^|\s)(\d{1,3}(?:\.\d+)?)%\s+[\d.]+\s*[kKMG]?i?B\/s\b/ },
   // a line that is only a percentage (many scripts print this); a bare `n/m`
@@ -518,6 +518,7 @@ async function listOutputs($: Engine) {
 // When commands the plugin does not follow (servers, watchers) started: their
 // output files appear too, so no file is claimed near one of them.
 let untrackedStarts: number[] = []
+const UNTRACKED_TOOLS = new Set(['Agent', 'Workflow', 'Monitor'])
 
 /**
  * Finds the foreground command's own output file: one that appeared after it
@@ -583,8 +584,8 @@ async function pollOutput($: Engine, job: BuildJob, at: number): Promise<Partial
   // last count never sends the bar backwards.
   // ffmpeg: the longest input, so a logo before the film does not set the length.
   let media = job.mediaSeconds ?? 0
-  for (const [, h, m, s] of chunk.matchAll(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/g)) {
-    media = Math.max(media, seconds(h ?? '0', m ?? '0', s ?? '0'))
+  for (const [, hours, m, s] of chunk.matchAll(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/g)) {
+    media = Math.max(media, seconds(hours ?? '0', m ?? '0', s ?? '0'))
   }
   if (media > 0) change.mediaSeconds = media
 
@@ -685,7 +686,7 @@ async function countCrates($: Engine, job: BuildJob) {
   if (exitCode !== 0) return {}
   const crates = new Set(stdout.split('\n').map(l => l.replace(/ \(\*\)$/, '').trim()).filter(Boolean))
   // The project's own crates print a folder: ` (/repo/lib)`, ` (C:\repo)`;
-  // a git or registry source prints a URL: ` (https://…)`, ` (registry+…)`.
+  // a git or registry source prints its source in parentheses after the version.
   const local = [...crates].filter(c => / \((?![a-z][\w+.-]+:)[^)]*[/\\]/i.test(c)).length
   return { crates: crates.size || undefined, localCrates: local || undefined }
 }
@@ -1075,7 +1076,7 @@ function base64(bytes: Uint8Array) {
  */
 function stripSvg(f: number | undefined, status?: BuildJob['status']) {
   const w = 240
-  const h = 14
+  const tall = 14
   const stops = (from: number, to: number, n = 12) =>
     Array.from({ length: n + 1 }, (_, k) => {
       const x = from + ((to - from) * k) / n
@@ -1093,7 +1094,7 @@ function stripSvg(f: number | undefined, status?: BuildJob['status']) {
       ? `<rect x="2" y="4" width="${beam.toFixed(1)}" height="6" rx="3" fill="url(#s)" clip-path="url(#c)"/>`
       : ''
   return (
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">` +
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${tall}" viewBox="0 0 ${w} ${tall}">` +
     `<defs><linearGradient id="g">${stops(0, lit || 0.001)}</linearGradient>` +
     `<linearGradient id="p"><stop offset="0" stop-color="${glowColor}" stop-opacity="0"/><stop offset="1" stop-color="${glowColor}"/></linearGradient>` +
     `<linearGradient id="s" x1="-1" x2="0"><stop offset="0" stop-color="#fff" stop-opacity="0"/><stop offset="0.5" stop-color="#fff" stop-opacity="0.35"/><stop offset="1" stop-color="#fff" stop-opacity="0"/>` +
@@ -1136,13 +1137,6 @@ export const register: Register = (on, options) => {
 
     return next(e)
   })
-
-  // A background agent writes an output file into the same folder: no
-  // command's file is claimed near its start.
-  on('tool.run', { tool: ['Agent', 'Workflow', 'Monitor'] }, async ($, e, next) => {
-    untrackedStarts.push(await $.clock.now())
-    return next(e)
-  }).catch(($, e, next) => next(e))
 
   // A `/clear` or `/resume` moves to another session: its output folder differs.
   on('session.end', async ($, e, next) => {
@@ -1239,6 +1233,12 @@ export const register: Register = (on, options) => {
   // A background task's end comes in as a <task-notification> row naming its
   // id. Only rows the engine adds count: the model writing about one does not.
   on('session.append', async ($, e, next) => {
+    // A background agent, workflow or monitor writes an output file into the
+    // same folder: no command's file is claimed near its start.
+    const startsUntracked = e.message.type === 'assistant' && e.message.content.some(
+      block => block.type === 'tool_use' && typeof block.name === 'string' && UNTRACKED_TOOLS.has(block.name),
+    )
+    if (startsUntracked) untrackedStarts.push(await $.clock.now())
     const isModel = e.message.type === 'assistant' || e.origin?.kind === 'model'
     const running = isModel ? [] : (await read($, jobs)).filter(j => j.taskId && !j.status)
     if (running.length > 0) {

@@ -650,14 +650,17 @@ test('a count stays through a long silent step', async ($, on) => {
 test('a background agent started with a command keeps its file from being claimed', async ($, on) => {
   const w = world(on, { runMs: 60_000 })
   await start($)
-  const agent = $.tool.call({ tool: 'Agent', prompt: 'look', description: 'look', run_in_background: true } as Any).catch(() => undefined)
+  // The model's row that starts a background agent.
+  await $.session.append({
+    message: { type: 'assistant', content: [{ type: 'tool_use', id: 'a1', name: 'Agent', input: { prompt: 'look' } }] },
+  } as Any)
   const running = bash($, 'make all')
   await w.clock.advance(200)
   w.write('[12/48] agent line\n')
   await w.clock.advance(5000)
   expect(await bandText($)).not.toMatch(/from its output/)
   await w.clock.advance(60_000)
-  await Promise.all([running, agent])
+  await running
 })
 
 test('git dependencies are not counted as the project\'s own crates', async ($, on) => {

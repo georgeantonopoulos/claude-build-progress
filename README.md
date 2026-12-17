@@ -112,12 +112,30 @@ Commands that run until you stop them have no end to estimate, so they get no ba
 
 Change it in Claude Code's plugin settings (`/plugin`, then **build-progress**).
 
-## Privacy
+## Privacy: what it reads, runs and sends
 
-- **Stays on your machine:** the commands' output it reads, and its history, kept in Claude Code's store for the plugin: for each command, its text, the program and folder it ran in, and the time and output size of its last three runs. 120 entries in all, the oldest dropped first.
-- **Sent anywhere:** only the guess. When `modelGuess` is on and a command has nothing else to estimate from, the command line (passed through Claude Code's credential redaction first) and your OS and CPU type go to Haiku on your own Claude account, once for that command. Turn `modelGuess` off to send nothing.
-- **Runs on your machine:** for cargo builds only, and only where a bar is drawn, `cargo tree --offline` in the project's folder, once per build, for at most 20 seconds. Nothing else.
-- It never changes or blocks a command; it only adds a few quick lookups before each Bash command starts, and notes when a background agent starts. If any part of the plugin fails, the command runs exactly as it would without it.
+Everything the plugin touches, in one place.
+
+**What it reads**
+
+- **Your commands' output.** Claude Code writes each shell command's output to a file in its own task folder for this session. The plugin finds that folder from the session's own paths (`$.session.info`), lists it, and reads only the new part of the file belonging to a command it shows a bar for, to find progress lines like `[12/48]` or `45%`.
+- **Rows added to the conversation** (a `session.append` hook). It looks at two kinds of row only: a `<task-notification>` that says a background command finished, which ends that command's bar, and the model starting a background Agent, Workflow or Monitor, so their output files are never mistaken for a command's. It passes every row on unchanged.
+- **Its own history,** kept in Claude Code's store for the plugin: for each command, its text, the program and folder it ran in, and the time and output size of its last three runs. 120 entries in all, the oldest dropped first.
+- **Your OS and CPU type** (`$.session.machine`), only to word the guess below.
+- It never reads environment variables, credentials, keys or any file outside the session's task folder.
+
+**What it runs**
+
+- **One program: `cargo tree`.** For cargo builds only, and only where a bar is drawn, it runs `cargo tree --offline` in the project's folder, once per build, for at most 20 seconds, to count the crates the build will compile, so the bar can show `12 of 48 crates`. The command is always `cargo tree --offline -e normal,build --prefix none -f {p}` (with `-e normal,build,dev` for tests and benches), followed by the build's own `--features`, `--all-features`, `--no-default-features`, `--target` and `-p` choices, or `--workspace`. `--offline` means it never downloads anything. Nothing else is ever started.
+
+**What it sends, and where**
+
+- **Only the rough guess, only to Claude.** When `modelGuess` is on and a command has nothing else to estimate from, the plugin makes one call through Claude Code's own model call (`$.model.complete`) to Haiku on your own Claude account: the command line, cut to 1,500 characters, and your OS and CPU type. Before sending, the command line goes through Claude Code's own redaction call (`$.session.redact`), which replaces anything that looks like a credential. No folder path, no output, no conversation text is sent. Turn `modelGuess` off and the plugin sends nothing at all.
+- It makes no other network calls and names no servers.
+
+**What it never does**
+
+- It never changes, blocks or approves a command, a tool call or a permission. Its hooks on Bash and TaskStop let each call run exactly as it would without the plugin and only watch it start and end. If any part of the plugin fails, the command runs as it would without it.
 
 ## Limits
 
