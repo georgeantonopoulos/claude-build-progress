@@ -519,6 +519,8 @@ async function listOutputs($: Engine) {
 // output files appear too, so no file is claimed near one of them.
 let untrackedStarts: number[] = []
 const UNTRACKED_TOOLS = new Set(['Agent', 'Workflow', 'Monitor'])
+// Those calls the model has written and that have not run yet, by id.
+const untrackedCalls = new Set<string>()
 
 /**
  * Finds the foreground command's own output file: one that appeared after it
@@ -1234,11 +1236,15 @@ export const register: Register = (on, options) => {
   // id. Only rows the engine adds count: the model writing about one does not.
   on('session.append', async ($, e, next) => {
     // A background agent, workflow or monitor writes an output file into the
-    // same folder: no command's file is claimed near its start.
-    const startsUntracked = e.message.type === 'assistant' && e.message.content.some(
-      block => block.type === 'tool_use' && typeof block.name === 'string' && UNTRACKED_TOOLS.has(block.name),
-    )
-    if (startsUntracked) untrackedStarts.push(await $.clock.now())
+    // same folder: no command's file is claimed near its start. The model's
+    // row names the call before it runs (it may wait behind a build, or be
+    // refused); its result row, which comes as it launches, marks the start.
+    for (const block of e.message.content) {
+      const isCall = block.type === 'tool_use' && typeof block.name === 'string' && UNTRACKED_TOOLS.has(block.name)
+      if (isCall && typeof block.id === 'string') untrackedCalls.add(block.id)
+      const callId = block.type === 'tool_result' && typeof block.tool_use_id === 'string' ? block.tool_use_id : ''
+      if (callId && untrackedCalls.delete(callId) && block.is_error !== true) untrackedStarts.push(await $.clock.now())
+    }
     const isModel = e.message.type === 'assistant' || e.origin?.kind === 'model'
     const running = isModel ? [] : (await read($, jobs)).filter(j => j.taskId && !j.status)
     if (running.length > 0) {

@@ -650,15 +650,34 @@ test('a count stays through a long silent step', async ($, on) => {
 test('a background agent started with a command keeps its file from being claimed', async ($, on) => {
   const w = world(on, { runMs: 60_000 })
   await start($)
-  // The model's row that starts a background agent.
+  // The model writes the agent's call, then it launches with the command.
   await $.session.append({
     message: { type: 'assistant', content: [{ type: 'tool_use', id: 'a1', name: 'Agent', input: { prompt: 'look' } }] },
+  } as Any)
+  await $.session.append({
+    message: { type: 'user', content: [{ type: 'tool_result', tool_use_id: 'a1', content: 'Async agent launched' }] },
   } as Any)
   const running = bash($, 'make all')
   await w.clock.advance(200)
   w.write('[12/48] agent line\n')
   await w.clock.advance(5000)
   expect(await bandText($)).not.toMatch(/from its output/)
+  await w.clock.advance(60_000)
+  await running
+})
+
+test('an agent waiting behind a build does not take the build\'s output', async ($, on) => {
+  const w = world(on, { runMs: 60_000 })
+  await start($)
+  // One reply: the build, then an agent that runs only once the build ends.
+  await $.session.append({
+    message: { type: 'assistant', content: [{ type: 'tool_use', id: 'a2', name: 'Agent', input: { prompt: 'look' } }] },
+  } as Any)
+  const running = bash($, 'make all')
+  await w.clock.advance(1000)
+  w.write('[12/48] Building CXX object a.o\n')
+  await w.clock.advance(5000)
+  expect(await bandText($)).toMatch(/from its output/)
   await w.clock.advance(60_000)
   await running
 })

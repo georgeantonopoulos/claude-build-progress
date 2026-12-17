@@ -118,8 +118,10 @@ Everything the plugin touches, in one place.
 
 **What it reads**
 
-- **Your commands' output.** Claude Code writes each shell command's output to a file in its own task folder for this session. The plugin finds that folder from the session's own paths (`$.session.info`), lists it, and reads only the new part of the file belonging to a command it shows a bar for, to find progress lines like `[12/48]` or `45%`.
-- **Rows added to the conversation** (a `session.append` hook). It looks at two kinds of row only: a `<task-notification>` that says a background command finished, which ends that command's bar, and the model starting a background Agent, Workflow or Monitor, so their output files are never mistaken for a command's. It passes every row on unchanged.
+- **Your commands' output.** Claude Code writes each shell command's output to a file in its own task folder for this session. The plugin finds that folder from the session's own paths (`$.session.info`), lists it, and reads the output file of each command it follows (every Bash command that is not a server or watcher, whether or not its bar is showing), a new part at a time, to find progress lines like `[12/48]` or `45%`.
+- **Rows added to the conversation** (a `session.append` hook). It looks at three kinds of row only: a `<task-notification>` that says a background command finished, which ends that command's bar; the model's call of an Agent, Workflow or Monitor; and that call's result as it launches, so its output file is never mistaken for a command's. It passes every row on unchanged.
+- **Each Bash call and its result:** the command, Claude's short description of it (the bar's label), the folder it runs in (`$.session.cwd`), and from its result whether it went to the background, its task id and output file, and whether it was interrupted. A TaskStop call's result, to end that task's bar.
+- **Whether anything draws the band** (`$.session.surfaces`), so it asks for no guess where no bar is seen.
 - **Its own history,** kept in Claude Code's store for the plugin: for each command, its text, the program and folder it ran in, and the time and output size of its last three runs. 120 entries in all, the oldest dropped first.
 - **Your OS and CPU type** (`$.session.machine`), only to word the guess below.
 - It never reads environment variables, credentials, keys or any file outside the session's task folder.
