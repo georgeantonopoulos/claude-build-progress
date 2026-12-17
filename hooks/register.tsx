@@ -572,10 +572,10 @@ async function pollOutput($: Engine, job: BuildJob, at: number): Promise<Partial
   if (size === job.bytes) return change
   const start = size < job.bytes ? 0 : job.bytes
   const from = Math.max(start, size - CHUNK_BYTES)
-  const read = await $.fs.read(path, { offset: from, length: size - from })
+  const added = await $.fs.read(path, { offset: from, length: size - from })
   // Only what is new, after the line the last read cut off: a line read
   // before never counts as new progress again.
-  const chunk = (from === job.bytes ? (job.partial ?? '') : '') + read
+  const chunk = (from === job.bytes ? (job.partial ?? '') : '') + added
   const cut = Math.max(chunk.lastIndexOf('\n'), chunk.lastIndexOf('\r'))
   change.partial = chunk.slice(cut + 1).slice(-TAIL_BYTES)
   const tail = chunk.slice(-TAIL_BYTES)
