@@ -124,8 +124,42 @@ const SUBCOMMAND_TOOLS = new Set(['cargo', 'npm', 'pnpm', 'yarn', 'bun', 'git', 
 // Their flags, before the subcommand, that take a value (`git -C dir clone`).
 const TOOL_VALUE_FLAGS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--manifest-path', '-f', '--file', '--project', '-n', '--namespace', '--context', '--config', '--prefix', '-w', '--workspace', '--filter', '-F', '-H', '--host', '--cwd', '--dir', '--loglevel', '--tag', '--registry', '--otp'])
 // The heavy step of a script, preferred as its name when present.
-const BUILD =
-  /(?:^|[;&|({\n])\s*(?:(?:do|then|else|xargs|env|time|nice|nohup|sudo|xcrun|npx|bunx|caffeinate(?:\s+-\w+)*|timeout\s+\S+|rustup\s+run\s+\S+|pnpm\s+exec|(?:ba|z)?sh(?:\s+-\w+)*)\s+|[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(cargo\s+(?:[+-]\S*\s+)*(?:build|test|clippy|check|bench|install|nextest|doc)(?![\w-])|(?:\S*\/)?(?:package|release|build)(?:_\w+)?\.sh(?![\w-])|xcodebuild(?![\w-])|swift\s+build|make(?![\w-])|cmake\s+--build|ninja(?![\w-])|docker\s+(?:buildx\s+)?build|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?build(?![\w:.-])|tsc(?![\w-]))/
+// Words that only lead into the real command (`sudo`, `env`, `sh -c`).
+const BUILD_LEADS = [
+  'do',
+  'then',
+  'else',
+  'xargs',
+  'env',
+  'time',
+  'nice',
+  'nohup',
+  'sudo',
+  'xcrun',
+  'npx',
+  'bunx',
+  String.raw`caffeinate(?:\s+-\w+)*`,
+  String.raw`timeout\s+\S+`,
+  String.raw`rustup\s+run\s+\S+`,
+  String.raw`pnpm\s+exec`,
+  String.raw`(?:ba|z)?sh(?:\s+-\w+)*`,
+].join('|')
+// The build steps themselves.
+const BUILD_STEPS = [
+  String.raw`cargo\s+(?:[+-]\S*\s+)*(?:build|test|clippy|check|bench|install|nextest|doc)(?![\w-])`,
+  String.raw`(?:\S*\/)?(?:package|release|build)(?:_\w+)?\.sh(?![\w-])`,
+  String.raw`xcodebuild(?![\w-])`,
+  String.raw`swift\s+build`,
+  String.raw`make(?![\w-])`,
+  String.raw`cmake\s+--build`,
+  String.raw`ninja(?![\w-])`,
+  String.raw`docker\s+(?:buildx\s+)?build`,
+  String.raw`(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?build(?![\w:.-])`,
+  String.raw`tsc(?![\w-])`,
+].join('|')
+const BUILD = new RegExp(
+  String.raw`(?:^|[;&|({\n])\s*(?:(?:${BUILD_LEADS})\s+|[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(${BUILD_STEPS})`,
+)
 
 // What an interrupted run's error text starts with; a build's own output
 // ("error: aborting due to 2 previous errors") must not count.
