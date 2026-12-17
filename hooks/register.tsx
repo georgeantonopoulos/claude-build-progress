@@ -1010,12 +1010,10 @@ const packRgb = (rgb: number[]) =>
 const DEFAULT_COLOR = 0x01000000
 
 /**
- * The strip for a terminal `Raster`: one row of cells painted by background
- * colour alone. A cell's background fills the whole cell, line spacing
- * included, so the lit part is one seamless gradient with no glyph edges and
- * no gaps between rows. Unlit cells keep the terminal's own background with a
- * thin `─` track, so nothing assumes what colour the terminal is. A cell
- * lights only once the progress covers all of it.
+ * The strip for a terminal `Raster`: one thin line of light, `━` in a smooth
+ * gradient, on the terminal's own background with a dim `─` track, so
+ * nothing assumes what colour the terminal is. A cell lights only once the
+ * progress covers all of it; a half-covered head cell draws `╸`.
  */
 function stripCells(f: number | undefined, t: number, columns: number, status?: BuildJob['status']) {
   const words = new Uint32Array(columns * 3)
@@ -1042,9 +1040,13 @@ function stripCells(f: number | undefined, t: number, columns: number, status?: 
       const glow = d >= 0 ? Math.exp(-d * 28) : Math.exp(d * 60)
       if (glow > 0.12) color = energyRgb(0.45 + 0.5 * glow, 0)
     }
-    words[i * 3] = color ? 0x20 : 0x2500 // a space painted, or the track's line
-    words[i * 3 + 1] = color ? DEFAULT_COLOR : trackLine
-    words[i * 3 + 2] = color ? packRgb(color) : DEFAULT_COLOR
+    // A thin line: `━` lit, `╸` for a half cell at the head, `─` the track.
+    // Terminals join box-drawing lines cell to cell, so it reads as one line.
+    const isHalf = !color && fill !== undefined && isLive && i / columns < fill && (i + 0.5) / columns <= fill + 1e-9
+    if (isHalf) color = energyRgb(0.98, Math.min(1, charge + 0.2))
+    words[i * 3] = isHalf ? 0x2578 : color ? 0x2501 : 0x2500
+    words[i * 3 + 1] = color ? packRgb(color) : trackLine
+    words[i * 3 + 2] = DEFAULT_COLOR
   }
   return base64(new Uint8Array(words.buffer))
 }

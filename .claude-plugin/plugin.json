@@ -27,7 +27,7 @@
     "style": {
       "type": "string",
       "title": "Bar style",
-      "description": "energy: a solid strip of light that turns from amber to electric blue near the end, painted as pixels in the terminal and as a glowing vector in the apps. plain: Claude Code's own progress bar, still.",
+      "description": "energy: a line of light that turns from amber to electric blue near the end, drawn with line characters in the terminal and as a glowing vector in the apps. plain: Claude Code's own progress bar, still.",
       "default": "energy",
       "options": [
         "energy",

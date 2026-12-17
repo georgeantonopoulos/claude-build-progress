@@ -724,9 +724,10 @@ test('the energy strip is pixels lit to exactly the progress', async ($, on) => 
   expect(raster).toBeTruthy()
   const columns = raster?.props.columns as number
   const words = decodeCells(raster?.props.cells as string)
-  // Lit cells are painted by background; the rest keep the terminal's own.
-  const backgrounds = Array.from({ length: columns }, (_, i) => words[i * 3 + 2])
-  expect(backgrounds.filter(c => c !== 0x01000000).length).toBe(columns / 2)
+  // Lit cells are the heavy line `━`; the rest the thin track `─`.
+  const glyphs = Array.from({ length: columns }, (_, i) => words[i * 3])
+  expect(glyphs.filter(g => g === 0x2501).length).toBe(columns / 2)
+  expect(glyphs.filter(g => g === 0x2500).length).toBe(columns / 2)
   expect(await ui.find({ type: 'Text', text: /^50%$/ })).toBeTruthy()
   await ui.unmount()
   // The apps: one vector strip.

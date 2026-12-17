@@ -11,8 +11,13 @@
 </p>
 
 <p align="center">
-  <img src="docs/band.svg" alt="Illustration: three energy bars, amber turning electric blue near the end, above the Claude Code prompt. 'Build the release binary', 79% and turning from white heat to electric blue, about 22 seconds left, by crates, with the latest Compiling line under it. 'pip install', 42%, about 17 seconds left, from its output. 'Run the test suite', done in 48 seconds." width="100%">
-  <br><sub>Illustration</sub>
+  <img src="docs/band.svg" alt="Illustration: in a terminal, three thin lines of light above the Claude Code prompt, amber turning electric blue near the end. 'Build the release binary', 79% and turning from white heat to electric blue, about 22 seconds left, by crates, with the latest Compiling line under it. 'pip install', 42%, about 17 seconds left, from its output. 'Run the test suite', done in 48 seconds." width="100%">
+  <br><sub>In the terminal: a thin line of light, drawn with the terminal's own line characters</sub>
+</p>
+
+<p align="center">
+  <img src="docs/band-desktop.svg" alt="Illustration: the same three strips in the Claude Code desktop and mobile apps, as vector gradients with a soft glow. 'Build the release binary', 79% and turning from white heat to electric blue, about 22 seconds left, by crates, with the latest Compiling line under it. 'pip install', 42%, about 17 seconds left, from its output. 'Run the test suite', done in 48 seconds." width="100%">
+  <br><sub>In the desktop and mobile apps: a vector strip with a soft glow</sub>
 </p>
 
 ---
@@ -41,7 +46,7 @@ In the desktop app, click **+** next to the prompt box, then **Plugins**, **Add 
 |---|---|
 | **When** | Any Bash command Claude runs, in the foreground or the background, once it has run for 3 seconds. Quick commands never flash a bar. |
 | **The label** | The description Claude gave the command, or else the program doing the work (`cargo test`, `npm install`, `git clone`). |
-| **The look** | A solid strip of light, not a row of bars. In the terminal each lit cell is painted by its background colour, so the strip is one seamless gradient: a sheen slides along it towards a white-hot head, and unlit cells keep your terminal's own background with a thin track. It turns from warm amber to electric blue as the work nears its end (from about 55% done), and a finished strip is electric blue. In the desktop and mobile apps it is a vector gradient with a blurred glow. With no estimate, a pulse of light glides along the track. Only the lit length carries progress, a cell lighting once the work covers all of it; the animation stops when nothing draws the strip. Prefer a still bar? Set `style` to `plain`. |
+| **The look** | A line of light, not a row of bars. In the terminal it is one thin line of light drawn with the terminal's own line characters, which join seamlessly: a sheen slides along it towards a white-hot head, over a dim track on your terminal's own background. It turns from warm amber to electric blue as the work nears its end (from about 55% done), and a finished strip is electric blue. In the desktop and mobile apps it is a vector gradient with a blurred glow. With no estimate, a pulse of light glides along the track. Only the lit length carries progress: a cell lights once the work covers all of it, and a half-covered cell at the head draws half a line; the animation stops when nothing draws the strip. Prefer a still bar? Set `style` to `plain`. |
 | **The bar** | A percentage, the time so far, the time left, and in parentheses where the estimate came from. `estimating…` while one may still come; the time alone when none can. Past a time estimate the strip stops showing a share and a pulse runs along it instead, saying `past its usual ~40s` (past runs) or `past the guess of ~2m` (the model's guess). `finishing…` when the tool says it is done but is still linking or cleaning up. |
 | **Under it** | The command's latest line of output. |
 | **At the end** | For 8 seconds: electric blue for done, red for failed, dull brown for stopped (with `style` set to `plain`, green for done and red otherwise). Runs over 20 seconds also end with a toast saying how long they took. |
