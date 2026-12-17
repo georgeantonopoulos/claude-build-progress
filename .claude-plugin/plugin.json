@@ -27,7 +27,7 @@
     "style": {
       "type": "string",
       "title": "Bar style",
-      "description": "energy: amber energy flowing through the bar, with sparks at its head and a glow on desktop. plain: Claude Code's own progress bar, still.",
+      "description": "energy: a solid strip of light that turns from amber to electric blue near the end, painted as pixels in the terminal and as a glowing vector in the apps. plain: Claude Code's own progress bar, still.",
       "default": "energy",
       "options": [
         "energy",

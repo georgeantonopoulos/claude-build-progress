@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface as Engine, Register } from 'claude-code'
+import type { ElementConstructor, EngineInterface as Engine, Register, SvgProps } from 'claude-code'
 
 import type { BuildJob, Runs, Source } from '../types'
 
@@ -21,9 +21,6 @@ const GUESS_TIMEOUT_MS = 15000
 const KEEP_DONE_MS = 8000
 const TAIL_BYTES = 4096
 const CHUNK_BYTES = 1024 * 1024
-// Each read starts this far before the last one ended, so a line written
-// across two polls is still read whole.
-const OVERLAP_BYTES = 512
 // A printed count is dropped when output goes on without a newer one: soon
 // after a finished count, later after one part done. Silence keeps it.
 const PHASE_OVER_MS = 30_000
@@ -57,8 +54,8 @@ const ASSIGN = String.raw`(?:[A-Za-z_]\w*=\S*${SP})*`
 const START =
   String.raw`(?:^|[;&|(\n])[ \t]*${ASSIGN}` +
   String.raw`(?:(?:npx|bunx|pnpm${SP}exec|uv${SP}run|poetry${SP}run|nohup|time|exec|caffeinate(?:${SP}-\w+)*|` +
-  String.raw`sudo(?:${SP}-\w+(?:${SP}(?!-)[^\s;&|]+)?)*?|timeout(?:${SP}-\w+(?:${SP}[A-Z]+)?|${SP}--\S+)*${SP}\S+|` +
-  String.raw`nice(?:${SP}-n${SP}\S+|${SP}-\d+)?|env(?:${SP}-u${SP}\S+|${SP}-i)*)${SP}${ASSIGN})*`
+  String.raw`sudo(?:${SP}-\w+(?:${SP}(?!-)[^\s;&|]+)?)*?|timeout(?:${SP}-[ks]${SP}\S+|${SP}--(?:signal|kill-after)${SP}\S+|${SP}-\w+|${SP}--\S+)*${SP}\S+|` +
+  String.raw`nice(?:${SP}-n(?:${SP})?\S+|${SP}-\d+|${SP}--adjustment=\S+)?|env(?:${SP}-u${SP}\S+|${SP}-i|${SP}--)*|command)${SP}${ASSIGN})*`
 
 /**
  * Commands that run until stopped: a server, a watcher or a log follower has
@@ -82,15 +79,19 @@ const ENDLESS = new RegExp(
       String.raw`(?:\S*\/)?node_modules\/\.bin\/(?:vite(?!${SP}(?:build|optimize)${END})|next${SP}(?:dev|start))${END}`,
       String.raw`(?:docker|kubectl|podman)${ARGS}${SP}logs${ARGS}${SP}(?:-\w*f\w*|--follow)${END}`,
       String.raw`cargo(?:${SP}[+-][^\s;&|]*)*${SP}(?:run(?:${SP}(?!--${END})${ARG})*[ \t]*(?=$|[;&|)\n])|watch${END})`,
-      String.raw`(?:npm|pnpm|yarn|bun)(?:${SP}(?:--prefix|-w|--workspace|--filter|-F|-C|--cwd|--dir)${SP}${ARG}|${SP}workspace${SP}${ARG}|${SP}-[\w-]+(?==|${SP}-|${SP}run${END}))*${SP}(?:run${SP})?(?:dev|start|serve|watch|preview)${END}`,
+      // Flags before the script: those known to take a value, `--flag=value`,
+      // and other flags only where another flag or `run` follows, so
+      // `npm --tag dev publish` is not read as `npm dev`.
+      String.raw`(?:npm|pnpm|yarn|bun)(?:${SP}(?:--prefix|-w|--workspace|--filter|-F|-C|--cwd|--dir|--loglevel)${SP}${ARG}|${SP}workspace${SP}${ARG}|${SP}--?[\w-]+=\S+|${SP}(?:-r|--recursive|--parallel|-s|--silent)(?=${SP})|${SP}-[\w-]+(?=${SP}-|${SP}run${END}))*${SP}(?:run(?:${SP}-[\w-]+)*${SP})?(?:dev|start|serve|watch|preview)${END}`,
       String.raw`deno${SP}task${SP}(?:dev|start|serve|watch)${END}`,
       String.raw`webpack(?:-dev-server|${SP}serve)${END}`,
       String.raw`ng${SP}serve${END}`,
       String.raw`dotnet${SP}watch${END}`,
-      String.raw`make${SP}(?:dev|serve|watch|run)${END}`,
+      String.raw`make(?:${SP}-C${SP}\S+|${SP}-\w+)*${SP}(?:dev|serve|watch|run)${END}`,
+      String.raw`(?:turbo(?:${SP}run)?${SP}dev|nx${SP}(?:serve|dev)|wrangler${SP}dev|expo${SP}start|mix${SP}phx\.server|php${SP}-S|serve|bun${SP}--hot|(?:gradle|\.\/gradlew)${SP}bootRun)${END}`,
       String.raw`next${SP}(?:dev|start)${END}`,
       String.raw`vite(?!${SP}(?:build|optimize)${END})${END}`,
-      String.raw`python3?${SP}(?:-m${SP}http\.server|manage\.py${SP}runserver)${END}`,
+      String.raw`python3?${SP}(?:-m${SP}(?:http\.server|uvicorn|gunicorn|flask${SP}run|jupyter${SP}(?:lab|notebook))|manage\.py${SP}runserver)${END}`,
       String.raw`(?:uvicorn|gunicorn|hypercorn)${SP}`,
       String.raw`flask${SP}run${END}`,
       String.raw`jupyter(?:-|${SP})(?:lab|notebook)${END}`,
@@ -107,6 +108,7 @@ const ENDLESS = new RegExp(
 // take a value (`nice -n 10`, `env -u NAME`, `xargs -P 4`).
 const PREFIX_WORDS = new Set(['env', 'time', 'nice', 'nohup', 'sudo', 'xcrun', 'npx', 'bunx', 'caffeinate', 'do', 'then', 'else', 'xargs', 'exec', 'command', 'sh', 'bash', 'zsh', 'timeout'])
 const PREFIX_VALUE_FLAGS: Record<string, string[]> = {
+  // (`nice -n10` and `--adjustment=10` are one word each.)
   sudo: ['-u', '-g', '-C', '-D', '-h', '-p'],
   nice: ['-n'],
   env: ['-u', '-C', '-S'],
@@ -120,10 +122,10 @@ const SETUP_WORDS = new Set(['cd', 'pushd', 'popd', 'set', 'export', 'unset', 's
 // Programs whose first argument names what they do (`npm install`, `git clone`).
 const SUBCOMMAND_TOOLS = new Set(['cargo', 'npm', 'pnpm', 'yarn', 'bun', 'git', 'go', 'docker', 'podman', 'kubectl', 'gh', 'pip', 'pip3', 'uv', 'poetry', 'brew', 'gradle', 'gradlew', 'mvn', 'dotnet', 'terraform', 'helm', 'swift', 'rustup', 'conda', 'apt', 'apt-get', 'dnf', 'gcloud', 'aws', 'az', 'deno', 'make', 'cmake', 'bazel', 'nix', 'flutter', 'pod', 'fastlane', 'xcrun', 'claude'])
 // Their flags, before the subcommand, that take a value (`git -C dir clone`).
-const TOOL_VALUE_FLAGS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--manifest-path', '-f', '--file', '--project', '-n', '--namespace', '--context', '--config', '--prefix', '-w', '--workspace', '--filter', '-F', '-H', '--host', '--cwd', '--dir'])
+const TOOL_VALUE_FLAGS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--manifest-path', '-f', '--file', '--project', '-n', '--namespace', '--context', '--config', '--prefix', '-w', '--workspace', '--filter', '-F', '-H', '--host', '--cwd', '--dir', '--loglevel', '--tag', '--registry', '--otp'])
 // The heavy step of a script, preferred as its name when present.
 const BUILD =
-  /(?:^|[;&|({\n])\s*(?:(?:do|then|else|xargs|env|time|nice|nohup|sudo|xcrun|npx|bunx|caffeinate(?:\s+-\w+)*|timeout\s+\S+|rustup\s+run\s+\S+|pnpm\s+exec|(?:ba|z)?sh(?:\s+-\w+)*)\s+|[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(cargo\s+(?:[+-]\S*\s+)*(?:build|test|clippy|check|bench|install|nextest|doc)(?![\w-])|(?:\S*\/)?(?:package|release|build)(?:_\w+)?\.sh(?![\w-])|xcodebuild(?![\w-])|swift\s+build|make(?![\w-])|cmake\s+--build|ninja(?![\w-])|docker\s+(?:buildx\s+)?build|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?build(?![\w-])|tsc(?![\w-]))/
+  /(?:^|[;&|({\n])\s*(?:(?:do|then|else|xargs|env|time|nice|nohup|sudo|xcrun|npx|bunx|caffeinate(?:\s+-\w+)*|timeout\s+\S+|rustup\s+run\s+\S+|pnpm\s+exec|(?:ba|z)?sh(?:\s+-\w+)*)\s+|[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(cargo\s+(?:[+-]\S*\s+)*(?:build|test|clippy|check|bench|install|nextest|doc)(?![\w-])|(?:\S*\/)?(?:package|release|build)(?:_\w+)?\.sh(?![\w-])|xcodebuild(?![\w-])|swift\s+build|make(?![\w-])|cmake\s+--build|ninja(?![\w-])|docker\s+(?:buildx\s+)?build|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?build(?![\w:.-])|tsc(?![\w-]))/
 
 // What an interrupted run's error text starts with; a build's own output
 // ("error: aborting due to 2 previous errors") must not count.
@@ -220,6 +222,30 @@ function commandText(command: string) {
 const plain = (command: string) => commandText(unwrap(command))
 
 /** The program doing the work, with its subcommand: `npm install`, `git clone`. */
+const INTERPRETERS = /^(?:python[\d.]*|node|ruby|perl|php|Rscript|julia|lua|osascript)$/
+
+/** `python -m pytest` → `python pytest`; `node scripts/build.mjs` → `node build.mjs`. */
+function withScript(name: string, words: string[], from: number) {
+  for (let i = from; i < words.length; i++) {
+    const word = words[i] ?? ''
+    if (word === '-m') return words[i + 1] ? `${name} ${words[i + 1]}` : name
+    if (word === '-c' || word === '-e') return `${name} ${word}`
+    if (/^(?:-[WXQr]|--require|--import|--loader|--with|--python|--from)$/.test(word)) {
+      i += 1
+      continue
+    }
+    if (word.startsWith('-')) continue
+    const script = word.replace(/^\S*\//, '')
+    // `uv run python train.py`: the script after the interpreter.
+    if (INTERPRETERS.test(script)) return withScript(`${name} ${script}`, words, i + 1)
+    return /^[\w.:@-]+$/.test(script) ? `${name} ${script}` : name
+  }
+  return name
+}
+
+// Runners whose own name says nothing of the work: their variants share no time.
+const GENERIC_FAMILIES = /^(?:command|(?:\S+ )+-[ce]|(?:docker|podman) (?:run|exec)|kubectl \S+|kubectl|ssh|xargs)@/
+
 function program(command: string) {
   const text = plain(command)
   const build = BUILD.exec(text)?.[1]
@@ -249,6 +275,9 @@ function program(command: string) {
     if (first.startsWith('""') || first.startsWith('$')) return 'command'
     const name = first.replace(/^\S*\//, '')
     if (!name) return 'command'
+    // An interpreter is as many commands as it has scripts: `python train.py`
+    // and `python manage.py migrate` share no history.
+    if (INTERPRETERS.test(name)) return withScript(name, words, 1)
     if (!SUBCOMMAND_TOOLS.has(name)) return name
     let at = 1
     while (/^[+-]/.test(words[at] ?? '')) at += TOOL_VALUE_FLAGS.has(words[at] ?? '') ? 2 : 1
@@ -257,6 +286,7 @@ function program(command: string) {
     if (!sub || !/^[a-z][\w:.-]*$/.test(sub)) return name
     // `npm run build`: the script names the work.
     const script = words[at + 1]
+    if (/^(?:uv|poetry|pdm|hatch|deno)$/.test(name) && sub === 'run') return withScript(`${name} run`, words, at + 1)
     const isPackageManager = /^(?:npm|pnpm|yarn|bun)$/.test(name)
     return isPackageManager && /^run(?:-script)?$/.test(sub) && script && /^\w[\w:.-]*$/.test(script)
       ? `${name} run ${script}`
@@ -292,18 +322,6 @@ function lastLine(text: string) {
 }
 
 const UNIT: Record<string, number> = { K: 1e3, M: 1e6, G: 1e9 }
-
-/** How many characters of `text` its first `bytes` UTF-8 bytes hold. */
-function charsInBytes(text: string, bytes: number) {
-  let used = 0
-  let i = 0
-  while (i < text.length && used < bytes) {
-    const code = text.codePointAt(i) ?? 0
-    used += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4
-    i += code >= 0x10000 ? 2 : 1
-  }
-  return i
-}
 
 const seconds = (h: string, m: string, s: string) => Number(h) * 3600 + Number(m) * 60 + Number(s)
 
@@ -415,7 +433,8 @@ function estimate(job: BuildJob, at: number): Estimate {
     // Output volume says how far along only roughly (a burst of warnings, a
     // silent link), so it is blended with time, and never alone says late.
     if (job.expectBytes && job.bytes > 0 && byTime < 1) {
-      return { f: Math.min(0.98, (Math.min(job.bytes / job.expectBytes, 1.5) + byTime) / 2), source: 'history' }
+      // Past last run's output it moves with time alone, never back.
+      return { f: (Math.min(1, job.bytes / job.expectBytes) + byTime) / 2, source: 'history' }
     }
     return { f: byTime, source: 'history', leftMs: job.expectMs - elapsed }
   }
@@ -551,14 +570,14 @@ async function pollOutput($: Engine, job: BuildJob, at: number): Promise<Partial
   // Over its last poll, or rewritten shorter: read on, or from the top.
   if (size === job.bytes) return change
   const start = size < job.bytes ? 0 : job.bytes
-  const from = Math.max(0, start - OVERLAP_BYTES, size - CHUNK_BYTES)
-  const chunk = await $.fs.read(path, { offset: from, length: size - from })
-  // The re-read overlap only completes a line cut at the last read; lines it
-  // held whole were read already, and must not count as new progress.
-  const seenChars = charsInBytes(chunk, start - from)
-  const before = chunk.slice(0, seenChars)
-  const fresh = before.slice(before.lastIndexOf('\n') + 1) + chunk.slice(seenChars)
-  const tail = fresh.slice(-TAIL_BYTES)
+  const from = Math.max(start, size - CHUNK_BYTES)
+  const read = await $.fs.read(path, { offset: from, length: size - from })
+  // Only what is new, after the line the last read cut off: a line read
+  // before never counts as new progress again.
+  const chunk = (from === job.bytes ? (job.partial ?? '') : '') + read
+  const cut = Math.max(chunk.lastIndexOf('\n'), chunk.lastIndexOf('\r'))
+  change.partial = chunk.slice(cut + 1).slice(-TAIL_BYTES)
+  const tail = chunk.slice(-TAIL_BYTES)
 
   // Progress a tool printed stays through silence: a silent link after its
   // last count never sends the bar backwards.
@@ -575,6 +594,8 @@ async function pollOutput($: Engine, job: BuildJob, at: number): Promise<Partial
     if (name) names.add(name)
     if (!isLocal) sawDependency = true
   }
+  // New crates compiling end an earlier step's count (git's 100%).
+  const isNewWork = names.size > (job.compiled?.length ?? 0)
   if (names.size > 0) {
     change.compiled = [...names]
     change.sawDependency = sawDependency
@@ -589,7 +610,7 @@ async function pollOutput($: Engine, job: BuildJob, at: number): Promise<Partial
     // download) is over and the next source takes the bar; a step part done
     // keeps its count for longer, as its tool may just be talking.
     const quiet = at - (job.printedAt ?? at)
-    if ((job.printed >= 0.99 && quiet >= PHASE_OVER_MS) || quiet >= STALE_COUNT_MS) change.printed = undefined
+    if ((job.printed >= 0.99 && (quiet >= PHASE_OVER_MS || isNewWork)) || quiet >= STALE_COUNT_MS) change.printed = undefined
   }
   return { ...change, bytes: size, grewAt: at, lastLine: lastLine(tail) || job.lastLine }
 }
@@ -634,7 +655,7 @@ function expectFrom(history: Record<string, Runs>, key: string, family: string) 
       isExactHistory: true,
     }
   }
-  const variants = history[`family:${family}`]
+  const variants = GENERIC_FAMILIES.test(family) ? undefined : history[`family:${family}`]
   return variants?.length ? { expectMs: Math.max(...variants.map(r => r.ms)) } : {}
 }
 
@@ -649,8 +670,16 @@ async function countCrates($: Engine, job: BuildJob) {
   const kinds = /cargo\s+(?:[+-]\S*\s+)*(?:test|nextest|bench)\b/.test(text) ? 'normal,build,dev' : 'normal,build'
   // `-p one` builds that package alone, not the whole workspace.
   const packages = [...text.matchAll(/(?:^|\s)(?:-p|--package)(?:\s+|=)([\w.:@-]+)/g)].flatMap(m => ['-p', m[1] ?? ''])
+  // The same features and target as the build, or the count misses crates.
+  // Read from the cargo command itself, with its quotes, not a pipe after it.
+  const cargo = unwrap(job.command).split(/\|\||&&|[|;\n]/).find(part => /(?:^|\s)cargo\s/.test(` ${part}`)) ?? ''
+  const scope: string[] = []
+  for (const m of cargo.matchAll(/(?:^|\s)(--all-features|--no-default-features)(?=\s|$)|(?:^|\s)(-F|--features|--target)(?:\s+|=)("[^"]*"|'[^']*'|[^\s"']+)/g)) {
+    if (m[1]) scope.push(m[1])
+    else if (m[2] && m[3]) scope.push(m[2], m[3].replace(/^["']|["']$/g, ''))
+  }
   const { exitCode, stdout } = await $.process.run(
-    ['cargo', 'tree', '--offline', '-e', kinds, '--prefix', 'none', '-f', '{p}', ...(packages.length ? packages : ['--workspace'])],
+    ['cargo', 'tree', '--offline', '-e', kinds, '--prefix', 'none', '-f', '{p}', ...scope, ...(packages.length ? packages : ['--workspace'])],
     { cwd: workDir(job), timeoutMs: 20000 },
   )
   if (exitCode !== 0) return {}
@@ -760,7 +789,12 @@ async function finish($: Engine, match: (j: BuildJob) => boolean, status: BuildJ
 
 async function poll($: Engine) {
   const list = await read($, jobs)
-  if (list.length === 0) return
+  if (list.length === 0) {
+    hasMotion = false
+    frameTicker?.cancel()
+    frameTicker = undefined
+    return
+  }
   const at = await $.clock.now()
   untrackedStarts = untrackedStarts.filter(t => at - t < 60_000)
   const polled = new Map<string, Partial<BuildJob>>()
@@ -858,7 +892,6 @@ async function poll($: Engine) {
 /* The energy bar                                                            */
 /* ------------------------------------------------------------------------ */
 
-type Run = { text: string; color: string }
 
 // Amber from embers to white heat, by intensity 0..1.
 const AMBER: [number, [number, number, number]][] = [
@@ -868,84 +901,210 @@ const AMBER: [number, [number, number, number]][] = [
   [0.8, [0xff, 0xbe, 0x38]],
   [1, [0xff, 0xf1, 0xc8]],
 ]
-const TRACK = '#33260f'
-const EIGHTHS = ['', '▏', '▎', '▍', '▌', '▋', '▊', '▉', '█']
+// Electric blue, the same intensities: what the energy becomes near the end.
+const ELECTRIC: [number, [number, number, number]][] = [
+  [0, [0x02, 0x14, 0x33]],
+  [0.35, [0x08, 0x4a, 0xb8]],
+  [0.6, [0x1e, 0x8c, 0xff]],
+  [0.8, [0x4f, 0xd4, 0xff]],
+  [1, [0xe8, 0xfb, 0xff]],
+]
+// Warm white heat, where the amber turns white.
+const WHITE_HOT: [number, [number, number, number]][] = [
+  [0, [0xf0, 0xd0, 0xa8]],
+  [0.35, [0xf6, 0xdc, 0xb4]],
+  [0.6, [0xfc, 0xec, 0xd4]],
+  [0.8, [0xff, 0xf6, 0xe8]],
+  [1, [0xff, 0xff, 0xff]],
+]
+// Cool white heat, where the white turns into blue.
+const ICE: [number, [number, number, number]][] = [
+  [0, [0xb4, 0xdc, 0xf4]],
+  [0.35, [0xbc, 0xe4, 0xf8]],
+  [0.6, [0xd4, 0xf0, 0xff]],
+  [0.8, [0xe8, 0xf8, 0xff]],
+  [1, [0xff, 0xff, 0xff]],
+]
+const TRACK_WARM: [number, number, number] = [0x33, 0x26, 0x0f]
+const TRACK_COLD: [number, number, number] = [0x0b, 0x20, 0x33]
 
-/** The amber at an intensity, in a few steps, so neighbouring cells share a run. */
-function amber(level: number) {
-  const v = Math.round(Math.min(1, Math.max(0, level)) * 20) / 20
-  for (let k = 1; k < AMBER.length; k++) {
-    const [b, hi] = AMBER[k]!
-    const [a, lo] = AMBER[k - 1]!
-    if (v <= b) {
-      const u = (v - a) / (b - a)
-      return `#${lo.map((c, n) => Math.round(c + (hi[n]! - c) * u).toString(16).padStart(2, '0')).join('')}`
-    }
+const clamp01 = (v: number) => Math.min(1, Math.max(0, v))
+const smoothstep = (a: number, b: number, v: number) => {
+  const u = clamp01((v - a) / (b - a))
+  return u * u * (3 - 2 * u)
+}
+const mix = (lo: readonly number[], hi: readonly number[], u: number) => lo.map((c, n) => c + ((hi[n] ?? c) - c) * u)
+const hex = (rgb: number[]) => `#${rgb.map(c => Math.round(c).toString(16).padStart(2, '0')).join('')}`
+
+function along(stops: [number, [number, number, number]][], v: number) {
+  for (let k = 1; k < stops.length; k++) {
+    const [b, hi] = stops[k]!
+    const [a, lo] = stops[k - 1]!
+    if (v <= b) return mix(lo, hi, (v - a) / (b - a))
   }
-  return '#fff1c8'
+  return stops.at(-1)![1]
 }
 
-/** A steady pseudo-random number in 0..1 for a cell at a moment. */
-function noise(a: number, b: number) {
-  const x = Math.sin(a * 12.9898 + b * 78.233) * 43758.5453
-  return x - Math.floor(x)
+/** The energy's colour as `#hex`, for the value beside the strip. */
+function energy(level: number, charge: number) {
+  return hex(energyRgb(level, charge))
+}
+
+/** How far the energy has turned from amber to electric blue: from 55% to 95% done. */
+function chargeAt(f: number | undefined, status?: BuildJob['status']) {
+  if (status === 'completed') return 1
+  return f === undefined || status ? 0 : smoothstep(0.55, 0.95, f)
+}
+
+/** The energy's colour, smooth (no steps): intensity 0..1, charge 0 amber to 1 electric blue. */
+function energyRgb(level: number, charge: number) {
+  // Amber heats towards white, then white cools into blue: amber and blue
+  // are never mixed, as their mix is grey.
+  // The two whites are both bright, so their short crossfade stays white.
+  const v = clamp01(level)
+  const c = clamp01(charge)
+  if (c <= 0.4) return mix(along(AMBER, v), along(WHITE_HOT, v), c / 0.4)
+  if (c <= 0.6) return mix(along(WHITE_HOT, v), along(ICE, v), (c - 0.4) / 0.2)
+  return mix(along(ICE, v), along(ELECTRIC, v), (c - 0.6) / 0.4)
+}
+
+const FAILED: [number, number, number] = [0xc2, 0x3b, 0x22]
+const STOPPED: [number, number, number] = [0x7a, 0x6a, 0x52]
+
+/**
+ * The colour of the strip at `x` (0 tail to 1 far end) at time `t` seconds:
+ * a solid beam up to `f` lit by a slow wave towards a bright head, a soft
+ * bloom just past it, and a dim track beyond. With no estimate a pulse
+ * glides along the track.
+ */
+function stripRgb(x: number, f: number | undefined, t: number, status?: BuildJob['status']): number[] {
+  const charge = chargeAt(f, status)
+  const track = mix(TRACK_WARM, TRACK_COLD, charge)
+  if (status === 'failed' || status === 'stopped') {
+    const base = status === 'failed' ? FAILED : STOPPED
+    return mix(base, [0, 0, 0], 0.25 * x)
+  }
+  if (status === 'completed') return energyRgb(0.62 + 0.14 * Math.sin(x * Math.PI), 1)
+  if (f === undefined) {
+    const head = ((t * 0.45) % 1.4) - 0.2
+    const d = head - x
+    const glow = d >= 0 ? Math.exp(-d * 9) : Math.exp(d * 40)
+    return mix(track, energyRgb(0.55 + 0.4 * glow, 0), glow)
+  }
+  const fill = clamp01(f)
+  if (x <= fill) {
+    const wave = 0.5 + 0.5 * Math.sin(2 * Math.PI * (x * 1.6 - t * 0.5))
+    const heat = Math.exp(-(fill - x) * 9)
+    const lead = smoothstep(0.45, 0.7, fill) * 0.35
+    const place = fill > 0 ? x / fill : 1
+    return energyRgb(0.4 + 0.2 * wave + 0.4 * heat, charge * (0.8 + 0.2 * place) + lead * heat)
+  }
+  // A faint bloom right past the head, much darker than the beam.
+  const bloom = 0.35 * Math.exp(-(x - fill) * 40) * (fill > 0 ? 1 : 0)
+  return mix(track, energyRgb(0.7, charge), bloom)
+}
+
+const packRgb = (rgb: number[]) =>
+  ((Math.round(rgb[0] ?? 0) & 255) << 16) | ((Math.round(rgb[1] ?? 0) & 255) << 8) | (Math.round(rgb[2] ?? 0) & 255)
+
+const DEFAULT_COLOR = 0x01000000
+
+/**
+ * The strip for a terminal `Raster`: one row of cells painted by background
+ * colour alone. A cell's background fills the whole cell, line spacing
+ * included, so the lit part is one seamless gradient with no glyph edges and
+ * no gaps between rows. Unlit cells keep the terminal's own background with a
+ * thin `─` track, so nothing assumes what colour the terminal is. A cell
+ * lights only once the progress covers all of it.
+ */
+function stripCells(f: number | undefined, t: number, columns: number, status?: BuildJob['status']) {
+  const words = new Uint32Array(columns * 3)
+  const charge = chargeAt(f, status)
+  const isLive = !status
+  const fill = status ? 1 : f === undefined ? undefined : clamp01(f)
+  const trackLine = packRgb(mix(mix(TRACK_WARM, TRACK_COLD, charge), [0x9a, 0x92, 0x88], 0.35))
+  // A sheen crossing the lit part every few seconds.
+  const sheen = ((t * 0.32) % 1.5) - 0.25
+  for (let i = 0; i < columns; i++) {
+    const x = (i + 0.5) / columns
+    let color: number[] | undefined
+    if (fill !== undefined && (i + 1) / columns <= fill + 1e-9) {
+      const body = stripRgb(x, f, t, status)
+      const along = fill > 0 ? x / fill : x
+      const shine = isLive ? 0.45 * Math.exp(-(((along - sheen) * 7) ** 2)) : 0
+      const isHead = isLive && (i + 2) / columns > fill
+      color = isHead ? energyRgb(0.98, Math.min(1, charge + 0.2)) : mix(body, energyRgb(1, charge), shine)
+    } else if (fill === undefined && isLive) {
+      // No estimate: a pulse of light glides along the track.
+      const head = ((t * 0.45) % 1.4) - 0.2
+      const d = head - x
+      // Short, about three cells, so no frame of it reads as a fill.
+      const glow = d >= 0 ? Math.exp(-d * 28) : Math.exp(d * 60)
+      if (glow > 0.12) color = energyRgb(0.45 + 0.5 * glow, 0)
+    }
+    words[i * 3] = color ? 0x20 : 0x2500 // a space painted, or the track's line
+    words[i * 3 + 1] = color ? DEFAULT_COLOR : trackLine
+    words[i * 3 + 2] = color ? packRgb(color) : DEFAULT_COLOR
+  }
+  return base64(new Uint8Array(words.buffer))
+}
+
+const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+
+/** Standard padded base64. */
+function base64(bytes: Uint8Array) {
+  let out = ''
+  for (let i = 0; i < bytes.length; i += 3) {
+    const a = bytes[i] ?? 0
+    const b = bytes[i + 1]
+    const c = bytes[i + 2]
+    const n = (a << 16) | ((b ?? 0) << 8) | (c ?? 0)
+    out += B64[(n >> 18) & 63]! + B64[(n >> 12) & 63]!
+    out += b === undefined ? '=' : B64[(n >> 6) & 63]!
+    out += c === undefined ? '=' : B64[n & 63]!
+  }
+  return out
 }
 
 /**
- * One bar of flowing amber energy, `width` cells wide at time `t` seconds:
- * waves of heat run through the filled part towards a white-hot head that
- * throws sparks, embers drift along the empty track, and with no estimate a
- * comet sweeps across it. A finished bar holds still.
+ * The strip as a vector for the desktop and mobile apps: a rounded gradient
+ * with a blurred glow and a shimmer that moves on its own, so no frames are
+ * sent.
  */
-function energyRuns(f: number | undefined, t: number, width: number, status?: BuildJob['status']): Run[] {
-  const cells: { ch: string; color: string }[] = []
-  for (let i = 0; i < width; i++) {
-    // Embers drift right along the track, a few cells a second.
-    const ember = noise(i - Math.floor(t * 4), 7) > 0.9
-    cells.push(ember ? { ch: '·', color: amber(0.32) } : { ch: '─', color: TRACK })
-  }
-  if (status) {
-    for (let i = 0; i < width; i++) {
-      cells[i] =
-        status === 'completed'
-          ? { ch: '█', color: amber(0.62 + 0.18 * Math.sin(i / 3)) }
-          : { ch: '█', color: status === 'failed' ? '#a3341f' : '#6b5a40' }
-    }
-  } else if (f === undefined) {
-    const head = ((t * 14) % (width + 8)) - 4
-    for (let i = 0; i < width; i++) {
-      const d = head - i
-      if (d < 0 || d >= 5) continue
-      cells[i] = { ch: d < 1 ? '█' : d < 2 ? '▓' : d < 3.5 ? '▒' : '░', color: amber(0.25 + 0.75 * Math.exp(-d * 0.7)) }
-    }
-  } else {
-    const fill = Math.min(1, Math.max(0, f)) * width
-    const n = Math.min(width, Math.floor(fill))
-    for (let i = 0; i < n; i++) {
-      const wave = 0.5 + 0.5 * Math.sin(2 * Math.PI * (i / 7 - t * 1.4))
-      const ripple = 0.5 + 0.5 * Math.sin(2 * Math.PI * (i / 2.9 - t * 2.3))
-      const heat = Math.exp(-(n - 1 - i) / 2.2)
-      const flicker = noise(i, Math.floor(t * 8)) > 0.92 ? 0.15 : 0
-      cells[i] = { ch: '█', color: amber(0.3 + 0.35 * wave + 0.12 * ripple + 0.3 * heat + flicker) }
-    }
-    let edge = n
-    const part = EIGHTHS[Math.round((fill - n) * 8)] ?? ''
-    if (part && edge < width) {
-      cells[edge] = { ch: part, color: amber(0.97) }
-      edge += 1
-    }
-    // Sparks thrown off the head.
-    const spark = noise(edge, Math.floor(t * 10))
-    if (edge < width) cells[edge] = { ch: spark > 0.5 ? '▒' : '░', color: amber(0.55 + 0.3 * spark) }
-    if (edge + 1 < width && noise(edge + 1, Math.floor(t * 10)) > 0.55) cells[edge + 1] = { ch: '░', color: amber(0.38) }
-  }
-  const runs: Run[] = []
-  for (const { ch, color } of cells) {
-    const last = runs.at(-1)
-    if (last && last.color === color) last.text += ch
-    else runs.push({ text: ch, color })
-  }
-  return runs
+function stripSvg(f: number | undefined, status?: BuildJob['status']) {
+  const w = 240
+  const h = 14
+  const stops = (from: number, to: number, n = 12) =>
+    Array.from({ length: n + 1 }, (_, k) => {
+      const x = from + ((to - from) * k) / n
+      return `<stop offset="${(k / n).toFixed(3)}" stop-color="${hex(stripRgb(x, f, 0, status))}"/>`
+    }).join('')
+  const lit = status ? 1 : f === undefined ? 0 : clamp01(f)
+  const beam = Math.max(0, lit * (w - 4))
+  const glowColor = hex(energyRgb(0.7, chargeAt(f, status)))
+  const pulse =
+    f === undefined && !status
+      ? `<rect x="-60" y="4" width="60" height="6" rx="3" fill="url(#p)"><animate attributeName="x" from="-60" to="${w}" dur="2.2s" repeatCount="indefinite"/></rect>`
+      : ''
+  const shimmer =
+    !status && beam > 8
+      ? `<rect x="2" y="4" width="${beam.toFixed(1)}" height="6" rx="3" fill="url(#s)" clip-path="url(#c)"/>`
+      : ''
+  return (
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">` +
+    `<defs><linearGradient id="g">${stops(0, lit || 0.001)}</linearGradient>` +
+    `<linearGradient id="p"><stop offset="0" stop-color="${glowColor}" stop-opacity="0"/><stop offset="1" stop-color="${glowColor}"/></linearGradient>` +
+    `<linearGradient id="s" x1="-1" x2="0"><stop offset="0" stop-color="#fff" stop-opacity="0"/><stop offset="0.5" stop-color="#fff" stop-opacity="0.35"/><stop offset="1" stop-color="#fff" stop-opacity="0"/>` +
+    `<animate attributeName="x1" from="-1" to="1.5" dur="2.6s" repeatCount="indefinite"/><animate attributeName="x2" from="0" to="2.5" dur="2.6s" repeatCount="indefinite"/></linearGradient>` +
+    `<clipPath id="c"><rect x="2" y="4" width="${beam.toFixed(1)}" height="6" rx="3"/></clipPath>` +
+    `<filter id="b" x="-10%" y="-100%" width="120%" height="300%"><feGaussianBlur stdDeviation="2.5"/></filter></defs>` +
+    `<rect x="2" y="5.5" width="${w - 4}" height="3" rx="1.5" fill="${hex(mix(TRACK_WARM, TRACK_COLD, chargeAt(f, status)))}"/>` +
+    (beam > 0 ? `<rect x="2" y="3" width="${beam.toFixed(1)}" height="8" rx="4" fill="url(#g)" opacity="0.6" filter="url(#b)"/>` : '') +
+    (beam > 0 ? `<rect x="2" y="4" width="${beam.toFixed(1)}" height="6" rx="3" fill="url(#g)"/>` : '') +
+    shimmer +
+    pulse +
+    `</svg>`
+  )
 }
 
 /* ------------------------------------------------------------------------ */
@@ -987,6 +1146,8 @@ export const register: Register = (on, options) => {
   on('session.end', async ($, e, next) => {
     tasks = undefined
     for (const id of [...guesses.keys()]) stopGuess(id)
+    frameTicker?.cancel()
+    frameTicker = undefined
     return next(e)
   }).catch(($, e, next) => next(e))
 
@@ -1113,14 +1274,16 @@ export const register: Register = (on, options) => {
     )
     if (e.props.hasSurvey || list.length === 0) return next(e)
 
-    const { Box, Button, Progress, Text } = $.ui.resolve(e)
-    if (list.some(j => !j.status)) drawnAt = Math.max(polledAt, at - FRAME_MS)
+    const parts = $.ui.resolve(e)
+    const { Box, Button, Progress, Text } = parts
+    // The terminal paints cells; the apps draw a vector that animates itself.
+    const Raster = e.surface === 'terminal' && 'Raster' in parts ? parts.Raster : undefined
+    const Svg = e.surface !== 'terminal' ? (parts as { Svg?: ElementConstructor<SvgProps> }).Svg : undefined
+    if (Raster && list.some(j => !j.status)) drawnAt = Math.max(polledAt, at - FRAME_MS)
     // Reading `frame` subscribes the energy bars to the animation clock.
     const t = isPlain ? 0 : Math.max(await read($, frame), at) / 1000
     const columns = e.props.bodyColumns ?? 100
-    const width = columns >= 130 ? 28 : columns >= 100 ? 20 : 12
-    // Desktop draws a blurred glow under a bar; a tree holds at most four.
-    let glows = e.surface === 'desktop' ? 4 : 0
+    const width = columns >= 130 ? 32 : columns >= 100 ? 24 : 14
 
     return (
       <Box flexDirection="column">
@@ -1137,10 +1300,14 @@ export const register: Register = (on, options) => {
           } else if (f >= 1 && source === 'output') {
             // The tool says it is done with its count: linking, cleaning up.
             detail += ` · finishing… (${from})`
-          } else if (f >= 1 && (job.expectMs ?? job.guessMs)) {
+          } else if (f >= 1 && source === 'history' && job.expectMs) {
             // A time estimate that ran out says nothing more about how far
             // along it is: no 99%, just how long it usually takes.
-            detail += ` · past its usual ~${duration((source === 'guess' ? job.guessMs : job.expectMs) ?? 0)} (${from})`
+            detail += ` · past its usual ~${duration(job.expectMs)} (${from})`
+          } else if (f >= 1 && source === 'guess' && job.guessMs) {
+            detail += ` · past the guess of ~${duration(job.guessMs)} (${from})`
+          } else if (f >= 1 && source === 'crates') {
+            detail += ` · more crates than counted (${from})`
           } else if (f >= 1) {
             detail += ` · taking longer than expected (${from})`
           } else if (leftMs !== undefined) {
@@ -1151,49 +1318,34 @@ export const register: Register = (on, options) => {
             detail += ` (${from})`
           }
           // Past a time estimate the share is unknown: the bar sweeps instead.
-          const isOverrun = !job.status && f !== undefined && f >= 1 && source !== 'output' && source !== 'crates'
+          // A count that reached its end long ago no longer says how far along.
+          const isCountDone = source === 'output' && f !== undefined && f >= 1 && at - (job.printedAt ?? at) >= PHASE_OVER_MS
+          const isOverrun = !job.status && f !== undefined && ((f >= 1 && source !== 'output') || isCountDone)
           const shown = f === undefined || isOverrun ? undefined : Math.min(f, job.status ? 1 : 0.99)
           const color = job.status === 'completed' ? 'success' : job.status ? 'error' : undefined
           const valueText = job.status
             ? job.status === 'completed' ? 'done' : job.status
             : shown === undefined ? undefined : `${Math.round(shown * 100)}%`
 
-          let bar
-          if (isPlain) {
-            bar = <Progress label={job.label || 'command'} value={shown} valueText={valueText} color={color} />
-          } else {
-            const runs = energyRuns(shown, t, width, job.status)
-            const cells = (
-              <Text>
-                {runs.map((run, k) => (
-                  <Text key={`${job.id}-${k}`} color={run.color}>
-                    {run.text}
-                  </Text>
-                ))}
-              </Text>
-            )
-            const lit = job.status === 'completed' ? width : shown === undefined || job.status ? 0 : Math.round(shown * width)
-            const glow = lit > 0 && glows > 0
-            if (glow) glows -= 1
-            bar = (
-              <Box gap="sm">
-                <Text weight="semibold">{job.label || 'command'}</Text>
-                {glow ? (
-                  <Box mono width={width} height={1}>
-                    <Box position="absolute" blur={1} width={lit} height={1} backgroundColor="#ff9a1a" />
-                    <Box position="absolute">{cells}</Box>
-                  </Box>
-                ) : (
-                  <Box mono>{cells}</Box>
-                )}
-                {valueText ? (
-                  <Text color={job.status && job.status !== 'completed' ? '#e0644a' : '#ffbe38'} weight="semibold">
-                    {valueText}
-                  </Text>
-                ) : null}
-              </Box>
-            )
-          }
+          const label = <Text weight="semibold">{job.label || 'command'}</Text>
+          const strip = isPlain ? undefined : Raster ? (
+            <Raster key={`strip-${job.id}`} columns={width} rows={1} cells={stripCells(shown, t, width, job.status)} />
+          ) : Svg ? (
+            <Svg isInteractive source={stripSvg(shown, job.status)} alt={`${job.label || 'command'}: ${valueText ?? 'running'}`} width={240} height={14} />
+          ) : undefined
+          const bar = strip ? (
+            <Box gap="sm">
+              {label}
+              {strip}
+              {valueText ? (
+                <Text color={job.status && job.status !== 'completed' ? '#e0644a' : energy(0.8, chargeAt(shown, job.status))} weight="semibold">
+                  {valueText}
+                </Text>
+              ) : null}
+            </Box>
+          ) : (
+            <Progress label={job.label || 'command'} value={shown} valueText={valueText} color={color} />
+          )
 
           return (
             <Box key={job.id} flexDirection="column">

@@ -196,7 +196,7 @@ test('the label is the description, else the program doing the work', async ($, 
     ['cd /repo && RUSTUP_TOOLCHAIN=stable cargo test --locked', 'cargo test', undefined],
     ['npm install', 'npm install', undefined],
     ['git clone https://example.com/x.git', 'git clone', undefined],
-    ['python3 scripts/fetch.py', 'python3', undefined],
+    ['python3 scripts/fetch.py', 'python3 fetch.py', undefined],
     ['bash scripts/package_app.sh out', 'package_app.sh', undefined],
     [
       'set -e\nOUT=~/x; mkdir -p "$OUT"\npython3 scripts/fetch_deps.py\n# don\'t skip\nrustup run stable env RUSTFLAGS="a=b" scripts/package_app.sh "$OUT/App.app"\necho \'ok\'',
@@ -580,6 +580,19 @@ test('servers behind workspace flags, prefixes and other tools get no bar; insta
     'dotnet watch run',
     'cat <<< "hi"\nnpm run dev',
     'echo $((1<<3))\nnpm run dev',
+    'npm --workspace=web run dev',
+    'pnpm --filter=web dev',
+    'npm --loglevel warn run dev',
+    'pnpm -r dev',
+    'npm run --silent dev',
+    'nice -n10 npm run dev',
+    'timeout -k 5 60 npm run dev',
+    'command npm run dev',
+    'make -C web dev',
+    'python -m uvicorn app:app',
+    'turbo dev',
+    'wrangler dev',
+    'php -S localhost:8000',
   ]) {
     const before = w.toasts.length
     const running = bash($, command)
@@ -698,19 +711,29 @@ test("an earlier step's 100% gives way once more output follows", async ($, on) 
   await running
 })
 
-test('the energy bar draws amber cells, and the plain style a standard bar', async ($, on) => {
+test('the energy strip is pixels lit to exactly the progress', async ($, on) => {
   const w = world(on, { runMs: 60_000 })
   await start($)
   const running = bash($, 'ninja -C build')
   await w.clock.advance(1000)
   w.write('[24/48] Building CXX object foo.o\n')
   await w.clock.advance(4000)
-  for (const surface of ['terminal', 'desktop'] as const) {
-    const ui = await $.ui.mount(band(surface))
-    expect(await ui.find({ type: 'Text', text: /█/ })).toBeTruthy()
-    expect(await ui.find({ type: 'Text', text: /^50%$/ })).toBeTruthy()
-    await ui.unmount()
-  }
+  // The terminal: a one-row Raster lit for exactly half its width.
+  let ui = await $.ui.mount(band('terminal'))
+  const raster = (await ui.findAll({})).find(x => x.type === 'Raster')
+  expect(raster).toBeTruthy()
+  const columns = raster?.props.columns as number
+  const words = decodeCells(raster?.props.cells as string)
+  // Lit cells are painted by background; the rest keep the terminal's own.
+  const backgrounds = Array.from({ length: columns }, (_, i) => words[i * 3 + 2])
+  expect(backgrounds.filter(c => c !== 0x01000000).length).toBe(columns / 2)
+  expect(await ui.find({ type: 'Text', text: /^50%$/ })).toBeTruthy()
+  await ui.unmount()
+  // The apps: one vector strip.
+  ui = await $.ui.mount(band('desktop'))
+  expect((await ui.findAll({})).some(x => x.type === 'Svg')).toBe(true)
+  expect(await ui.find({ type: 'Text', text: /^50%$/ })).toBeTruthy()
+  await ui.unmount()
   await w.clock.advance(60_000)
   await running
 })
@@ -723,7 +746,7 @@ test('the plain style draws a standard bar', { options: { style: 'plain' } }, as
   w.write('[24/48] Building CXX object foo.o\n')
   await w.clock.advance(4000)
   const ui = await $.ui.mount(band('terminal'))
-  expect(await ui.find({ type: 'Text', text: /█/ })).toBeFalsy()
+  expect((await ui.findAll({})).some(x => x.type === 'Raster')).toBe(false)
   await ui.unmount()
   await w.clock.advance(60_000)
   await running
@@ -741,3 +764,66 @@ test('past its usual time, a bar stops claiming a share and says the usual time'
   await w.clock.advance(120_000)
   await running
 })
+
+test('the energy turns from amber to electric blue as it nears the end', async ($, on) => {
+  const w = world(on, { runMs: 60_000 })
+  await start($)
+  const running = bash($, 'ninja -C build')
+  await w.clock.advance(1000)
+  w.write('[10/48] Building CXX object a.o\n')
+  await w.clock.advance(4000)
+  let ui = await $.ui.mount(band('terminal'))
+  const early = (await ui.find({ type: 'Text', text: /^21%$/ }))?.props.color as string | undefined
+  await ui.unmount()
+  w.write('[47/48] Building CXX object z.o\n')
+  await w.clock.advance(2000)
+  ui = await $.ui.mount(band('terminal'))
+  const late = (await ui.find({ type: 'Text', text: /^98%$/ }))?.props.color as string | undefined
+  await ui.unmount()
+  // Warm: red above blue. Electric: blue above red.
+  const rgb = (c?: string) => [1, 3, 5].map(k => parseInt((c ?? '#000000').slice(k, k + 2), 16))
+  const [er, , eb] = rgb(early)
+  const [lr, , lb] = rgb(late)
+  expect(er! > eb!).toBe(true)
+  expect(lb! > lr!).toBe(true)
+  await w.clock.advance(60_000)
+  await running
+})
+
+test('a finite publish with a dev tag keeps its bar', async ($, on) => {
+  const w = world(on, { runMs: 30_000 })
+  await start($)
+  const running = bash($, 'npm --tag dev publish')
+  await w.clock.advance(30_000)
+  await running
+  expect(w.toasts).toEqual(['npm publish finished after 30s'])
+})
+
+test('scripts of one interpreter keep their own history', async ($, on) => {
+  const w = world(on, { runMs: 60_000, history: { 'family:python train.py@/repo': [{ bytes: 0, ms: 7_200_000 }] } })
+  await start($)
+  const running = bash($, 'python manage.py migrate')
+  await w.clock.advance(20_000)
+  const ui = await $.ui.mount(band('terminal'))
+  expect(await ui.find({ type: 'Text', text: /1h 59m/ })).toBeFalsy()
+  await ui.unmount()
+  await w.clock.advance(60_000)
+  await running
+})
+
+/** The Raster's cells: base64 of little-endian u32 triplets. */
+function decodeCells(text: string) {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+  const bytes: number[] = []
+  for (let i = 0; i < text.length; i += 4) {
+    const n = [0, 1, 2, 3].reduce((acc, k) => (acc << 6) | Math.max(0, alphabet.indexOf(text[i + k] ?? 'A')), 0)
+    bytes.push((n >> 16) & 255)
+    if (text[i + 2] !== '=') bytes.push((n >> 8) & 255)
+    if (text[i + 3] !== '=') bytes.push(n & 255)
+  }
+  const words: number[] = []
+  for (let i = 0; i + 3 < bytes.length; i += 4) {
+    words.push(((bytes[i] ?? 0) | ((bytes[i + 1] ?? 0) << 8) | ((bytes[i + 2] ?? 0) << 16) | ((bytes[i + 3] ?? 0) << 24)) >>> 0)
+  }
+  return words
+}

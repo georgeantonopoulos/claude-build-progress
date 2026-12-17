@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/band.svg" alt="Illustration: three amber energy bars above the Claude Code prompt. 'Build the release binary', 72%, about 25 seconds left, by crates, with the latest Compiling line under it. 'pip install', 41%, about 17 seconds left, from its output. 'Run the test suite', done in 48 seconds." width="100%">
+  <img src="docs/band.svg" alt="Illustration: three energy bars, amber turning electric blue near the end, above the Claude Code prompt. 'Build the release binary', 79% and turning from white heat to electric blue, about 22 seconds left, by crates, with the latest Compiling line under it. 'pip install', 42%, about 17 seconds left, from its output. 'Run the test suite', done in 48 seconds." width="100%">
   <br><sub>Illustration</sub>
 </p>
 
@@ -41,10 +41,10 @@ In the desktop app, click **+** next to the prompt box, then **Plugins**, **Add 
 |---|---|
 | **When** | Any Bash command Claude runs, in the foreground or the background, once it has run for 3 seconds. Quick commands never flash a bar. |
 | **The label** | The description Claude gave the command, or else the program doing the work (`cargo test`, `npm install`, `git clone`). |
-| **The look** | Amber energy: waves of heat flow through the filled part towards a white-hot head that throws sparks, embers drift along the empty track, and on desktop the bar glows. With no estimate yet, a pulse sweeps the track. Only the filled length carries progress; the motion is decoration, and stops when nothing draws the bar. Prefer a still bar? Set `style` to `plain`. |
-| **The bar** | A percentage, the time so far, the time left, and in parentheses where the estimate came from. `estimating…` while one may still come; the time alone when none can. Past a time estimate (from past runs or the guess) the bar stops showing a share and sweeps, saying `past its usual ~40s`. `finishing…` when the tool says it is done but is still linking or cleaning up. |
+| **The look** | A solid strip of light, not a row of bars. In the terminal each lit cell is painted by its background colour, so the strip is one seamless gradient: a sheen slides along it towards a white-hot head, and unlit cells keep your terminal's own background with a thin track. It turns from warm amber to electric blue as the work nears its end (from about 55% done), and a finished strip is electric blue. In the desktop and mobile apps it is a vector gradient with a blurred glow. With no estimate, a pulse of light glides along the track. Only the lit length carries progress, a cell lighting once the work covers all of it; the animation stops when nothing draws the strip. Prefer a still bar? Set `style` to `plain`. |
+| **The bar** | A percentage, the time so far, the time left, and in parentheses where the estimate came from. `estimating…` while one may still come; the time alone when none can. Past a time estimate the strip stops showing a share and a pulse runs along it instead, saying `past its usual ~40s` (past runs) or `past the guess of ~2m` (the model's guess). `finishing…` when the tool says it is done but is still linking or cleaning up. |
 | **Under it** | The command's latest line of output. |
-| **At the end** | Green for done, red for failed or stopped, for 8 seconds. Runs over 20 seconds also end with a toast saying how long they took. |
+| **At the end** | For 8 seconds: electric blue for done, red for failed, dull brown for stopped (with `style` set to `plain`, green for done and red otherwise). Runs over 20 seconds also end with a toast saying how long they took. |
 | **Hide** | Hides a bar. The command is still followed, and still toasts when it ends. |
 
 ## How the estimate works
@@ -87,7 +87,7 @@ flowchart LR
 
 **5. Rough guess.** When none of the above has answered after 8 seconds, the plugin asks a small model (Haiku), once, how long the command should take. It waits for `cargo tree` first, asks nothing for a hidden bar or where nothing is drawn (`claude -p`), stops the call when the command ends, and gives up after 15 seconds. You can turn it off (see [Settings](#settings)).
 
-Past its estimate, a bar says `taking longer than expected`.
+Past its estimate a bar shows no percentage and says why: `past its usual ~40s` (past runs), `past the guess of ~2m` (the model's guess) or `more crates than counted` (cargo).
 
 ## What it leaves alone
 
@@ -102,7 +102,7 @@ Commands that run until you stop them have no end to estimate, so they get no ba
 
 | Setting | Default | What it does |
 |---|---|---|
-| `style` | energy | `energy`: the amber energy bar. `plain`: Claude Code's own progress bar, still. |
+| `style` | energy | `energy`: the flowing amber-to-electric-blue bar. `plain`: Claude Code's own progress bar, still. |
 | `modelGuess` | on | When a command has no other estimate, ask Haiku once for a guess. Off: such a bar shows the time so far until it ends. |
 
 Change it in Claude Code's plugin settings (`/plugin`, then **build-progress**).

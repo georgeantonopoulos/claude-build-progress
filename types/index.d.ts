@@ -29,6 +29,8 @@ export type BuildJob = {
    *  kept until it prints a newer one, and when it last printed one. */
   printed?: number
   printedAt?: number
+  /** The end of the output's last line, cut off by the last read. */
+  partial?: string
   /** When its output file was found gone, with no end seen. */
   goneAt?: number
   /** ffmpeg: the input's length, from its `Duration:` line, in seconds. */
