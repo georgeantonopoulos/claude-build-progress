@@ -66,7 +66,9 @@ flowchart LR
     D -- yes --> K["<b>by crates</b><br/>Compiling … vs cargo tree"]
     D -- no --> E{"Has a variant<br/>run before?"}
     E -- yes --> V["<b>from past runs</b><br/>same program, same folder"]
-    E -- no --> G["<b>rough guess</b><br/>one small model call"]
+    E -- no --> S{"Does it<br/>sleep first?"}
+    S -- yes --> Z["<b>from its sleep</b><br/>sleep 540; gh pr view"]
+    S -- no --> G["<b>rough guess</b><br/>one small model call"]
 ```
 
 **1. From its output.** Claude Code writes each command's output to a file as it runs, and the plugin reads that file every second. It only trusts the formats tools use for their own progress, so `100% of tests passed`, `Coverage: 83% | 120 lines` or a date in running text never move the bar. A count it read stays until the tool prints a newer one, so a long step never sends the bar backwards:
@@ -76,6 +78,7 @@ flowchart LR
 | ninja, cmake, yarn, docker buildkit | `[12/340]`, `[ 45%]`, `#7 [builder 3/10]` |
 | pytest | the trailing `[ 45%]` |
 | cargo, cargo nextest, ctest | `Building [==>] 120/254` (or `Checking`, `Testing`), `(12/340)`, `3/120 Test #3` |
+| cargo test | the tests that have ended (`test a::b ... ok`) against the `running 120 tests` before them |
 | git | `Receiving objects: 45%` |
 | pip, uv, tqdm | `━━━ 0.6/1.2 GB`, `45%\|████` |
 | rsync, wget, Homebrew, rclone | their percentage lines and bars |
@@ -90,11 +93,13 @@ A command that sends its output to a log of its own (`./build.sh > build.log 2>&
 
 **3. By crates,** for cargo. Crates started, against the crates `cargo tree` says the build compiles (it runs `cargo tree --offline` once, in the project's folder). Test dependencies count for `cargo test`, and `-p name` counts that package alone. When only the project's own crates are being rebuilt, only those count. The bar never moves backwards.
 
-**4. From a variant's past runs.** The same program (and subcommand, for tools like `cargo`, `npm` or `git`) in the same folder. A rebuild into a new output folder still has an estimate.
+**4. From a variant's past runs.** The same program (and subcommand, for tools like `cargo`, `npm` or `git`) in the same folder, and for cargo the same profile: a `--release` build never takes a debug build's time. A rebuild into a new output folder still has an estimate. The program is the command's work, not the quick steps around it: `cargo fmt --all && ./run.sh` is `run.sh`, `kill 2811; sleep 2; env -u X scripts/package.sh` is `package.sh`, and a build behind a wrapper (`env -u NAME cargo test`, `$T/env.sh cargo clippy`) is still the build. A command's own `sleep`s count too: `sleep 540; gh pr view` takes at least nine minutes, whatever a variant took.
 
-**5. Rough guess.** When none of the above has answered after 8 seconds, the plugin asks a small model (Haiku), once, how long the command should take. It waits for `cargo tree` first, asks nothing for a hidden bar or where nothing is drawn (`claude -p`), stops the call when the command ends, and gives up after 15 seconds. You can turn it off (see [Settings](#settings)).
+**5. From its sleep.** With none of the above, a command that sleeps before its work (outside any loop) is estimated by those sleeps: `sleep 120; cat out.txt` shows about two minutes. Sleeps inside a loop repeat an unknown number of times and say nothing.
 
-Past its estimate a bar shows no percentage and says why: `past its usual ~40s` (past runs), `past the guess of ~2m` (the model's guess) or `more crates than counted` (cargo).
+**6. Rough guess.** When none of the above has answered after 8 seconds, the plugin asks a small model (Haiku), once, how long the command should take. It waits for `cargo tree` first, asks nothing for a hidden bar or where nothing is drawn (`claude -p`), stops the call when the command ends, and gives up after 15 seconds. You can turn it off (see [Settings](#settings)).
+
+Past its estimate a bar shows no percentage and says why: `past its usual ~40s` (past runs), `past its sleep of 2m 00s`, `past the guess of ~2m` (the model's guess) or `more crates than counted` (cargo).
 
 ## What it leaves alone
 

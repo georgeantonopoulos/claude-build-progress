@@ -110,7 +110,7 @@ const bash = ($: Any, command: string, more: Record<string, unknown> = {}) =>
 async function bandText($: Any, surface: 'terminal' | 'desktop' = 'terminal') {
   const ui = await $.ui.mount(band(surface))
   const texts: string[] = []
-  for (const pattern of [/left|estimating|longer|done|failed|stopped|\(/, /\[|Compiling|Building|frame/]) {
+  for (const pattern of [/left|estimating|longer|past|done|failed|stopped|\(/, /\[|Compiling|Building|frame/]) {
     const found = await ui.find({ type: 'Text', text: pattern })
     if (found?.text) texts.push(found.text)
   }
@@ -184,7 +184,7 @@ test('a first run with nothing to go on asks for a rough guess, once', async ($,
 test('a variant of an earlier command uses its time', async ($, on) => {
   const w = world(on, {
     runMs: 120_000,
-    history: { 'family:cargo build@/repo': [{ bytes: 0, ms: 100_000 }] },
+    history: { 'family:cargo build --release@/repo': [{ bytes: 0, ms: 100_000 }] },
   })
   await start($)
   const running = bash($, 'cargo build --release --target-dir /new')
@@ -522,7 +522,7 @@ test('commands are read as a shell reads them', async ($, on) => {
     ['bash -c "cargo build --release"', 'cargo build'],
     ['nice -n 10 cargo test', 'cargo test'],
     ['git -C sub clone https://example.com/x.git', 'git clone'],
-    ['cat <<EOF > notes.txt && python3 fetch.py\nnpm run dev\nEOF', 'cat'],
+    ['cat <<EOF > notes.txt && python3 fetch.py\nnpm run dev\nEOF', 'python3 fetch.py'],
     ['tsc --watch=false', 'tsc'],
     ['make run-tests', 'make'],
     ['npm run dev:build', 'npm run dev:build'],
@@ -597,6 +597,19 @@ test('servers behind workspace flags, prefixes and other tools get no bar; insta
     'webpack serve',
     'ng serve',
     'dotnet watch run',
+  ]) {
+    const before = w.toasts.length
+    const running = bash($, command)
+    await w.clock.advance(30_000)
+    await running
+    expect([command, w.toasts.length]).toEqual([command, before])
+  }
+})
+
+test('servers behind arithmetic, here-strings and other runners get no bar', async ($, on) => {
+  const w = world(on, { runMs: 30_000 })
+  await start($)
+  for (const command of [
     'cat <<< "hi"\nnpm run dev',
     'echo $((1<<3))\nnpm run dev',
     'npm --workspace=web run dev',
@@ -952,32 +965,37 @@ test('a background command that writes a log is read from it until its notificat
   expect(await bandText($)).toMatch(/~5s left \(from its output\) \| \[6\/12\]/)
 })
 
-test('only the last step of work has a log: setup files, reports and others are not followed', async ($, on) => {
-  const w = world(on, { runMs: 60_000 })
-  await start($)
-  for (const [n, command] of [
-    'echo hi > note.txt; ninja',
-    'python3 gen.py > config.h && ninja',
-    'echo $(date) >> run.log; ninja',
-    'ninja 2> err.log',
-    'cargo build 2>&1 > out.log',
-    'ninja > a.log | tee b.log',
-    'ninja > /dev/null 2>&1',
-  ].entries()) {
-    const running = bash($, command)
-    await w.clock.advance(1000)
-    for (const name of ['note.txt', 'config.h', 'run.log', 'err.log', 'out.log', 'a.log', 'b.log']) {
-      w.writeLog(`/repo/${name}`, '[1/10] Building wrong\n')
+// Each case runs a minute of polls: split in two to stay within a test's time.
+const LOG_CASES = [
+  'echo hi > note.txt; ninja',
+  'python3 gen.py > config.h && ninja',
+  'echo $(date) >> run.log; ninja',
+  'ninja 2> err.log',
+  'cargo build 2>&1 > out.log',
+  'ninja > a.log | tee b.log',
+  'ninja > /dev/null 2>&1',
+]
+for (const [from, to] of [[0, 4], [4, LOG_CASES.length]] as const) {
+  test(`only the last step of work has a log: setup files, reports and others are not followed (${from + 1}-${to})`, async ($, on) => {
+    const w = world(on, { runMs: 60_000 })
+    await start($)
+    for (const [n, command] of LOG_CASES.entries()) {
+      if (n < from || n >= to) continue
+      const running = bash($, command)
+      await w.clock.advance(1000)
+      for (const name of ['note.txt', 'config.h', 'run.log', 'err.log', 'out.log', 'a.log', 'b.log']) {
+        w.writeLog(`/repo/${name}`, '[1/10] Building wrong\n')
+      }
+      w.write(`[${n + 2}/10] Building from the output file\n`)
+      await w.clock.advance(4000)
+      const text = await bandText($)
+      expect(text).not.toMatch(/\[1\/10\]/)
+      if (n === 0) expect(text).toMatch(/\[2\/10\]/)
+      await w.clock.advance(60_000)
+      await running
     }
-    w.write(`[${n + 2}/10] Building from the output file\n`)
-    await w.clock.advance(4000)
-    const text = await bandText($)
-    expect(text).not.toMatch(/\[1\/10\]/)
-    if (n === 0) expect(text).toMatch(/\[2\/10\]/)
-    await w.clock.advance(60_000)
-    await running
-  }
-})
+  })
+}
 
 test('a script run through a variable is named by its file', async ($, on) => {
   const w = world(on, { history: { 'family:run.sh@/repo': [{ bytes: 0, ms: 100_000 }] }, runMs: 30_000 })
@@ -1041,4 +1059,125 @@ test('a log moved away mid-run does not drop the bar as lost', async ($, on) => 
   await w.clock.advance(60_000)
   await running
   expect(w.toasts.at(-1)).toMatch(/^Make and package finished/)
+})
+
+test('a release build does not take a debug build\'s time', async ($, on) => {
+  const w = world(on, {
+    runMs: 120_000,
+    history: { 'family:cargo build@/repo': [{ bytes: 0, ms: 10_000 }] },
+  })
+  await start($)
+  const running = bash($, 'cargo build --release -p app')
+  await w.clock.advance(20_000)
+  expect(await bandText($)).not.toMatch(/from past runs|past its usual/)
+  await w.clock.advance(120_000)
+  await running
+})
+
+test('a command is named by its work, not the quick steps before it', async ($, on) => {
+  const w = world(on, { runMs: 30_000 })
+  await start($)
+  for (const [command, label] of [
+    ['cargo fmt --all && zsh /tmp/bench/run.sh $PWD fix 1; grep -E "BENCH" /tmp/out.txt', 'run.sh'],
+    ['kill 2811; sleep 2; rm -rf out.app; env -u PYO3_PYTHON -u DYLD_LIBRARY_PATH A=1 scripts/package_macos.sh out.app > /tmp/p.log 2>&1; echo exit $?', 'package_macos.sh'],
+    ['pgrep -fl "App" | head; rm -rf out.app; env -u PYO3_PYTHON RUSTUP_TOOLCHAIN=stable cargo test --locked --lib 2>&1 | tail -3', 'cargo test'],
+    ['T=/tmp/j; $T/env.sh cargo clippy --locked -p app -- -D warnings 2>&1 | tail -2', 'cargo clippy'],
+    ['E=/tmp/env.sh; $E cargo test --locked --lib -- nodes:: 2>&1 | grep "test result"', 'cargo test'],
+    ["sed -i '' 's/a/b/' src/x.rs && zsh /tmp/suite.sh", 'suite.sh'],
+    ['sleep 540; gh api repos/o/r/pulls/1/comments', 'gh api'],
+    ['pkill -f App; sleep 3; git status --short', 'pkill'],
+  ] as const) {
+    const before = w.toasts.length
+    const running = bash($, command)
+    await w.clock.advance(30_000)
+    await running
+    expect([command, w.toasts.length]).toEqual([command, before + 1])
+    expect(w.toasts.at(-1)).toBe(`${label} finished after 30s`)
+  }
+})
+
+test("a command's own sleep sets how long it takes at least", async ($, on) => {
+  const w = world(on, { runMs: 130_000 })
+  await start($)
+  const running = bash($, 'sleep 120; gh pr view 7 --json reviews')
+  await w.clock.advance(60_000)
+  expect(await bandText($)).toMatch(/~1m 00s left \(from its sleep\)/)
+  expect(w.calls.model).toBe(0)
+  await w.clock.advance(65_000)
+  expect(await bandText($)).toMatch(/past its sleep of 2m 00s/)
+  await w.clock.advance(10_000)
+  await running
+})
+
+test('sleeps in a loop or too short to show say nothing of the length', async ($, on) => {
+  const w = world(on, { runMs: 30_000 })
+  await start($)
+  for (const command of ['until [ -s out.txt ]; do sleep 15; done; cat out.txt', 'for i in $(seq 1 40); do sleep 10; done', 'sleep 1; ./slow-tool']) {
+    const running = bash($, command)
+    await w.clock.advance(5000)
+    expect([command, await bandText($)]).not.toEqual([command, expect.stringMatching(/from its sleep/)])
+    await w.clock.advance(30_000)
+    await running
+  }
+})
+
+test('cargo test counts the tests it has run against the total it announced', async ($, on) => {
+  const w = world(on, { runMs: 60_000 })
+  await start($)
+  const running = bash($, 'cargo test --lib')
+  await w.clock.advance(1000)
+  w.write('     Running unittests src/lib.rs (target/debug/deps/app-1)\n\nrunning 8 tests\ntest a::one ... ok\ntest a::two ... ok\n')
+  await w.clock.advance(2500)
+  expect(await bandText($)).toMatch(/left \(from its output\)/)
+  const ui = await $.ui.mount(band('terminal'))
+  expect((await ui.find({ type: 'Text', text: /%$/ }))?.text).toBe('25%')
+  await ui.unmount()
+  // A line already read never counts again, a cut line counts once whole.
+  w.write('test a::three ... ok\ntest a::fo')
+  await w.clock.advance(1000)
+  w.write('ur ... FAILED\n')
+  await w.clock.advance(1000)
+  const again = await $.ui.mount(band('terminal'))
+  expect((await again.find({ type: 'Text', text: /%$/ }))?.text).toBe('50%')
+  await again.unmount()
+  await w.clock.advance(60_000)
+  await running
+})
+
+test('the next test binary adds to the count instead of starting over', async ($, on) => {
+  const w = world(on, { runMs: 60_000 })
+  await start($)
+  const running = bash($, 'cargo test')
+  await w.clock.advance(1000)
+  w.write('running 2 tests\ntest a ... ok\ntest b ... ok\n')
+  await w.clock.advance(2500)
+  w.write('running 2 tests\ntest c ... ok\n')
+  await w.clock.advance(1000)
+  const ui = await $.ui.mount(band('terminal'))
+  expect((await ui.find({ type: 'Text', text: /%$/ }))?.text).toBe('75%')
+  await ui.unmount()
+  await w.clock.advance(60_000)
+  await running
+})
+
+test('sleeps of different lengths and program arguments after -- keep their own history', async ($, on) => {
+  const w = world(on, {
+    runMs: 70_000,
+    history: {
+      'family:sleep after sleep 600s@/repo': [{ bytes: 0, ms: 610_000 }],
+      'family:sleep@/repo': [{ bytes: 0, ms: 610_000 }],
+      'family:cargo test --release@/repo': [{ bytes: 0, ms: 600_000 }],
+    },
+  })
+  await start($)
+  let running = bash($, 'sleep 60; gh pr view 7')
+  await w.clock.advance(30_000)
+  expect(await bandText($)).toMatch(/~30s left \(from its sleep\)/)
+  await w.clock.advance(45_000)
+  await running
+  running = bash($, 'cargo test -- -r')
+  await w.clock.advance(30_000)
+  expect(await bandText($)).not.toMatch(/from past runs/)
+  await w.clock.advance(45_000)
+  await running
 })
