@@ -19,6 +19,13 @@ export type BuildJob = {
   taskId?: string
   /** The output file Claude Code streams the command's output into. */
   outputPath?: string
+  /** A log the command sends its output to itself (`> build.log`), whether
+   *  it appends to it and how long it was then, and whether the bar reads it
+   *  now in place of the output file. */
+  logPath?: string
+  logAppend?: boolean
+  logStartBytes?: number
+  isReadingLog?: boolean
   /** Output files that already existed when the command started. */
   knownOutputs?: string[]
   /** Bytes of output read so far, and when it last grew. */

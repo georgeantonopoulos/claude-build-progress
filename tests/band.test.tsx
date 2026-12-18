@@ -33,6 +33,8 @@ function world(on: Any, opts: { history?: Record<string, unknown>; runMs?: numbe
   const clock = mock.clock(on, { now: 1_000_000 })
   mock.store(on, opts.history ? { history: opts.history } : {})
   const file = { exists: false, text: '', mtimeMs: 0 }
+  // Logs the command writes itself, by path.
+  const logs = new Map<string, { text: string; mtimeMs: number }>()
   const toasts: string[] = []
   const calls = { model: 0, cargoTree: 0, treeArgs: [] as string[][] }
   const model: { text: string; fails?: boolean } = { text: '120' }
@@ -46,13 +48,22 @@ function world(on: Any, opts: { history?: Record<string, unknown>; runMs?: numbe
   on('session.machine', () => ({ value: { sysname: 'Darwin', machine: 'arm64', release: '', packageManagers: [], runtimes: [] } }))
   on('session.surfaces', () => ({ value: ['terminal'] }))
   on('session.redact', (_: Any, e: Any) => ({ value: e.text ?? e }))
-  on('fs.stat', (_: Any, e: Any) =>
-    e.path === TASKS ? { value: { kind: 'dir', size: 0, mtimeMs: 0, isLink: false } } : { value: { kind: 'file', size: file.text.length, mtimeMs: file.mtimeMs, isLink: false } },
-  )
+  on('fs.stat', (_: Any, e: Any) => {
+    if (e.path === TASKS) return { value: { kind: 'dir', size: 0, mtimeMs: 0, isLink: false } }
+    if (!e.path.startsWith(TASKS)) {
+      const log = logs.get(e.path)
+      if (!log) throw new Error('ENOENT')
+      return { value: { kind: 'file', size: log.text.length, mtimeMs: log.mtimeMs, isLink: false } }
+    }
+    return { value: { kind: 'file', size: file.text.length, mtimeMs: file.mtimeMs, isLink: false } }
+  })
   on('fs.list', () => ({
     value: file.exists ? [{ name: 'run1.output', kind: 'file', isLink: false, size: file.text.length, mtimeMs: file.mtimeMs }] : [],
   }))
-  on('fs.read', (_: Any, e: Any) => ({ value: file.text.slice(e.offset ?? 0, (e.offset ?? 0) + (e.length ?? file.text.length)) }))
+  on('fs.read', (_: Any, e: Any) => {
+    const text = e.path.startsWith(TASKS) ? file.text : (logs.get(e.path)?.text ?? '')
+    return { value: text.slice(e.offset ?? 0, (e.offset ?? 0) + (e.length ?? text.length)) }
+  })
   on('model.complete', () => {
     calls.model += 1
     if (model.fails) return { value: { isAnswered: false, reason: 'api-error', usage: {} } }
@@ -80,7 +91,15 @@ function world(on: Any, opts: { history?: Record<string, unknown>; runMs?: numbe
     file.mtimeMs = clock.now()
     file.text += text
   }
-  return { clock, toasts, write, calls, model, tree }
+  /** The command writes to a log of its own; `old` is one left from before it started. */
+  const writeLog = (path: string, text: string, old = false) => {
+    const log = logs.get(path) ?? { text: '', mtimeMs: 0 }
+    log.text += text
+    log.mtimeMs = old ? 0 : clock.now()
+    logs.set(path, log)
+  }
+  const dropLog = (path: string) => logs.delete(path)
+  return { clock, toasts, write, writeLog, dropLog, calls, model, tree }
 }
 
 const start = ($: Any) => $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
@@ -850,3 +869,176 @@ function decodeCells(text: string) {
   }
   return words
 }
+
+test('a command that sends its output to a log of its own is read from that log', async ($, on) => {
+  const w = world(on, { runMs: 60_000 })
+  await start($)
+  const command = [
+    'S=/tmp/scratch; cat > $S/build.sh <<\'EOF\'',
+    '#!/bin/sh',
+    'cargo build > /tmp/elsewhere.log',
+    'EOF',
+    'chmod +x $S/build.sh; cd /repo && $S/build.sh > $S/build.log 2>&1; echo exit=$?; tail -5 $S/build.log',
+  ].join('\n')
+  const running = bash($, command, { description: 'Build the test bundle' })
+  await w.clock.advance(1000)
+  w.write('')
+  await w.clock.advance(1000)
+  w.writeLog('/tmp/scratch/build.log', '[3/12] Building CXX object a.o\n')
+  await w.clock.advance(3000)
+  const text = await bandText($)
+  // 3 of 12 at 5s in: a quarter done.
+  expect(text).toMatch(/5s · ~15s left \(from its output\)/)
+  expect(text).toMatch(/\[3\/12\]/)
+  await w.clock.advance(60_000)
+  await running
+  expect(w.toasts.at(-1)).toMatch(/^Build the test bundle finished/)
+})
+
+test('a log left from an earlier run is not read until the command writes it', async ($, on) => {
+  const w = world(on, { runMs: 60_000 })
+  await start($)
+  w.writeLog('/repo/out.log', '[11/12] Building old\n', true)
+  const running = bash($, 'make -j8 > out.log')
+  await w.clock.advance(5000)
+  expect(await bandText($)).not.toMatch(/\[11\/12\]/)
+  w.writeLog('/repo/out.log', '[2/8] Building new\n')
+  await w.clock.advance(2000)
+  expect(await bandText($)).toMatch(/\[2\/8\]/)
+  await w.clock.advance(60_000)
+  await running
+})
+
+test('an appended log is read from where it ended; tee and &> are logs too', async ($, on) => {
+  const w = world(on, { runMs: 60_000 })
+  await start($)
+  w.writeLog('/repo/b.log', '[9/10] Building old\n', true)
+  const running = bash($, 'ninja 2>&1 | tee --append b.log')
+  await w.clock.advance(2000)
+  w.writeLog('/repo/b.log', 'nothing counted yet\n')
+  await w.clock.advance(3000)
+  const text = await bandText($)
+  expect(text).not.toMatch(/9\/10|old/)
+  await w.clock.advance(60_000)
+  await running
+
+  const again = bash($, 'make -j8 &> m.log')
+  await w.clock.advance(1000)
+  w.writeLog('/repo/m.log', '[1/4] Building new\n')
+  await w.clock.advance(4000)
+  expect(await bandText($)).toMatch(/5s · ~15s left \(from its output\) \| \[1\/4\]/)
+  await w.clock.advance(60_000)
+  await again
+})
+
+test('a background command that writes a log is read from it until its notification', async ($, on) => {
+  const w = world(on, {
+    answer: () => ({
+      result: {
+        stdout: '',
+        stderr: '',
+        interrupted: false,
+        backgroundTaskId: 'bg1',
+        backgroundOutputPath: `${TASKS}/run1.output`,
+      },
+    }),
+  })
+  await start($)
+  await bash($, 'S=/tmp/s2; $S/build.sh > $S/build.log 2>&1; tail -5 $S/build.log', { description: 'Build it' })
+  w.write('')
+  await w.clock.advance(1000)
+  w.writeLog('/tmp/s2/build.log', '[6/12] Building b.o\n')
+  await w.clock.advance(4000)
+  expect(await bandText($)).toMatch(/~5s left \(from its output\) \| \[6\/12\]/)
+})
+
+test('only the last step of work has a log: setup files, reports and others are not followed', async ($, on) => {
+  const w = world(on, { runMs: 60_000 })
+  await start($)
+  for (const [n, command] of [
+    'echo hi > note.txt; ninja',
+    'python3 gen.py > config.h && ninja',
+    'echo $(date) >> run.log; ninja',
+    'ninja 2> err.log',
+    'cargo build 2>&1 > out.log',
+    'ninja > a.log | tee b.log',
+    'ninja > /dev/null 2>&1',
+  ].entries()) {
+    const running = bash($, command)
+    await w.clock.advance(1000)
+    for (const name of ['note.txt', 'config.h', 'run.log', 'err.log', 'out.log', 'a.log', 'b.log']) {
+      w.writeLog(`/repo/${name}`, '[1/10] Building wrong\n')
+    }
+    w.write(`[${n + 2}/10] Building from the output file\n`)
+    await w.clock.advance(4000)
+    const text = await bandText($)
+    expect(text).not.toMatch(/\[1\/10\]/)
+    if (n === 0) expect(text).toMatch(/\[2\/10\]/)
+    await w.clock.advance(60_000)
+    await running
+  }
+})
+
+test('a script run through a variable is named by its file', async ($, on) => {
+  const w = world(on, { history: { 'family:run.sh@/repo': [{ bytes: 0, ms: 100_000 }] }, runMs: 30_000 })
+  await start($)
+  const running = bash($, 'S=/tmp/s1; $S/run.sh')
+  await w.clock.advance(5000)
+  expect(await bandText($)).toMatch(/1m 35s left \(from past runs\)/)
+  await w.clock.advance(30_000)
+  await running
+  expect(w.toasts.at(-1)).toBe('run.sh finished after 30s')
+})
+
+test('an appended log keeps only this run in history', async ($, on) => {
+  const w = world(on, { runMs: 30_000 })
+  await start($)
+  w.writeLog('/repo/c.log', 'x'.repeat(5000), true)
+  let running = bash($, 'make >> c.log')
+  await w.clock.advance(2000)
+  w.writeLog('/repo/c.log', 'y'.repeat(300))
+  await w.clock.advance(30_000)
+  await running
+  await w.clock.advance(10_000)
+  // The next run has written half of last run's 300 bytes, a sixth of its time.
+  running = bash($, 'make >> c.log')
+  await w.clock.advance(2000)
+  w.writeLog('/repo/c.log', 'z'.repeat(150))
+  await w.clock.advance(3000)
+  expect(await bandText($)).toMatch(/5s · ~10s left \(from past runs\)/)
+  await w.clock.advance(30_000)
+  await running
+})
+
+test('${VAR} logs, ${PIPESTATUS[0]} after them and tee --append are followed', async ($, on) => {
+  const w = world(on, { runMs: 60_000 })
+  await start($)
+  for (const [n, [command, log]] of ([
+    ['S=/tmp/v; make > ${S}/build.log 2>&1; echo exit=${PIPESTATUS[0]}', '/tmp/v/build.log'],
+    ['make 2>&1 | tee --append t.log; exit ${PIPESTATUS[0]}', '/repo/t.log'],
+  ] as const).entries()) {
+    const running = bash($, command)
+    await w.clock.advance(1000)
+    w.writeLog(log, `[${n + 3}/12] Building from the log\n`)
+    await w.clock.advance(4000)
+    expect(await bandText($)).toMatch(new RegExp(`\\[${n + 3}/12\\]`))
+    await w.clock.advance(60_000)
+    await running
+  }
+})
+
+test('a log moved away mid-run does not drop the bar as lost', async ($, on) => {
+  const w = world(on, { runMs: 180_000 })
+  await start($)
+  const running = bash($, './build.sh > m2.log; mv m2.log out/', { description: 'Make and package' })
+  await w.clock.advance(1000)
+  w.writeLog('/repo/m2.log', '[4/8] Building\n')
+  await w.clock.advance(4000)
+  expect(await bandText($)).toMatch(/\[4\/8\]/)
+  w.dropLog('/repo/m2.log')
+  await w.clock.advance(120_000)
+  expect(w.toasts.join()).not.toMatch(/not seen/)
+  await w.clock.advance(60_000)
+  await running
+  expect(w.toasts.at(-1)).toMatch(/^Make and package finished/)
+})

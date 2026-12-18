@@ -84,6 +84,8 @@ flowchart LR
 | Blender | `Sample 12/128` |
 | any script | a line that is only `45%` |
 
+A command that sends its output to a log of its own (`./build.sh > build.log 2>&1`, `make &> out.log`, `ninja 2>&1 | tee -a b.log`) may leave Claude Code's output file empty, so the plugin reads that log instead, once the command writes to it while its output file is still empty. A log left over from an earlier run is not read, and an appended log is read only from where it ended when the command started. Only the log of the command's last step of work counts, so in `python3 gen.py > config.h && make` the bar reads make's output, not `config.h`. Steps that write a file or report on one (`cat > build.sh <<EOF`, `echo … > f`, `tail -5 build.log`) are not that step. The log must be one plain file, a path or one through a variable the same command sets (`S=/tmp/x; … > $S/build.log`). It is not followed when it gets only errors (`2> err.log`) or when the progress still goes to the output file (`cargo build 2>&1 > log`), or when it is `/dev/null`.
+
 **2. From past runs of this exact command in this folder.** The longest of its last three successful runs: by time, steadied by how much output it wrote.
 
 **3. By crates,** for cargo. Crates started, against the crates `cargo tree` says the build compiles (it runs `cargo tree --offline` once, in the project's folder). Test dependencies count for `cargo test`, and `-p name` counts that package alone. When only the project's own crates are being rebuilt, only those count. The bar never moves backwards.
@@ -119,12 +121,13 @@ Everything the plugin touches, in one place.
 **What it reads**
 
 - **Your commands' output.** Claude Code writes each shell command's output to a file in its own task folder for this session. The plugin finds that folder from the session's own paths (`$.session.info`), lists it, and reads the output file of each command it follows (every Bash command that is not a server or watcher, whether or not its bar is showing), a new part at a time, to find progress lines like `[12/48]` or `45%`.
+- **A file the command redirects its output into.** When a command's last step of work sends its output to a file (`> build.log`, `&> log`, `| tee log`) and Claude Code's output file stays empty, the plugin reads that file the same way, while the command runs, and shows its latest line. It reads only that one file, and only once this run has written to it.
 - **Rows added to the conversation** (a `session.append` hook). It looks at three kinds of row only: a `<task-notification>` that says a background command finished, which ends that command's bar; the model's call of an Agent, Workflow or Monitor; and that call's result as it launches, so its output file is never mistaken for a command's. It passes every row on unchanged.
 - **Each Bash call and its result:** the command, Claude's short description of it (the bar's label), the folder it runs in (`$.session.cwd`), and from its result whether it went to the background, its task id and output file, and whether it was interrupted. A TaskStop call's result, to end that task's bar.
 - **Whether anything draws the band** (`$.session.surfaces`), so it asks for no guess where no bar is seen.
 - **Its own history,** kept in Claude Code's store for the plugin: for each command, its text, the program and folder it ran in, and the time and output size of its last three runs. 120 entries in all, the oldest dropped first.
 - **Your OS and CPU type** (`$.session.machine`), only to word the guess below.
-- It never reads environment variables, credentials, keys or any file outside the session's task folder.
+- It never reads environment variables, credentials, keys or any other file: only the session's task folder and a file the command itself redirects its output into.
 
 **What it runs**
 
@@ -142,6 +145,7 @@ Everything the plugin touches, in one place.
 ## Limits
 
 - **It relies on Claude Code internals.** Reading a foreground command's output relies on where Claude Code stores it, which is not a documented API. If a Claude Code update moves it, bars fall back to past runs and the guess.
+- **Logs it cannot name.** A log named through a variable the command does not set (`> "$LOG"`), with `~`, inside `if … then` or a `{ …; } > log` group, or one of several logs in one step gets no reading of its own; the bar uses past runs or the guess.
 - **Two commands at once.** When two commands start together, or a command starts beside a server or a background agent, and their output files cannot be told apart, neither reads its output. Their bars use past runs or the guess, so they never show each other's progress.
 - **Background subagents.** A subagent's background command that ends with the subagent sends no finish notice, so it gets no bar.
 - **Estimates are estimates.** Builds with a slow last step, such as a long link, can sit near the end for a while.

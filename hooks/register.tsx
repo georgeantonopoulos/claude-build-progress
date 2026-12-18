@@ -5,7 +5,7 @@ import type { BuildJob, Runs, Source } from '../types'
 
 // Change the tag when BuildJob's fields change: a reload then starts clean.
 const jobs = atom({ plugin: 'build-progress', key: 'jobs' } as const, [], {
-  shape: 'jobs-4',
+  shape: 'jobs-5',
 })
 // Moved on once a second while a job is shown, so the band redraws.
 const now = atom({ plugin: 'build-progress', key: 'now' } as const, 0)
@@ -288,9 +288,11 @@ function unwrap(command: string) {
  * at the start of a word runs to the end of the line, `$'…'` honours
  * backslashes, a heredoc's body is skipped from the next line to its marker
  * (the rest of the line that opens it is kept), and a quote that never closes
- * is left as it is (so a stray `'` hides nothing after it).
+ * is left as it is (so a stray `'` hides nothing after it). With `keepQuotes`,
+ * quoted text stays, its quotes too, but with the characters that split a
+ * command (`;`, `&`, `|`, `<`, `>`, brackets, line ends) turned to spaces.
  */
-function commandText(command: string) {
+function commandText(command: string, keepQuotes = false) {
   const text = command
   let out = ''
   let i = 0
@@ -346,7 +348,7 @@ function commandText(command: string) {
         out += c
         i += 1
       } else {
-        out += '""'
+        out += keepQuotes ? text.slice(i, j + 1).replace(/[;&|<>(){}\n]/g, ' ') : '""'
         i = j + 1
       }
     } else {
@@ -409,8 +411,10 @@ function program(command: string) {
     }
     const first = words[0]
     if (!first || SETUP_WORDS.has(first)) continue
-    // A quoted program (`"$CC" …`) cannot be named.
-    if (first.startsWith('""') || first.startsWith('$')) return 'command'
+    // A script under a variable's folder (`$S/build.sh`) is named by its file;
+    // a quoted program (`"$CC" …`) or a bare variable cannot be named.
+    const isScriptInVariable = /^\$(?:\w+|\{\w+\})\/(?:[^\s$]*\/)?[\w.-]+$/.test(first)
+    if (first.startsWith('""') || (first.startsWith('$') && !isScriptInVariable)) return 'command'
     const name = first.replace(/^\S*\//, '')
     if (!name) return 'command'
     // An interpreter is as many commands as it has scripts: `python train.py`
@@ -445,6 +449,90 @@ function workDir(job: BuildJob) {
   if (!dir || dir === '-' || dir.startsWith('~')) return job.cwd
   return dir.startsWith('/') ? dir : `${job.cwd}/${dir}`
 }
+
+/* ------------------------------------------------------------------------ */
+/* A log the command writes itself                                           */
+/* ------------------------------------------------------------------------ */
+
+// Programs that write a file rather than do the work (`cat > build.sh <<EOF`),
+// or report on it once it is done (`tail -5 build.log`).
+const FILE_WRITERS = new Set(['cat', 'echo', 'printf', 'tee'])
+const REPORT_WORDS = new Set(['tail', 'head', 'sed', 'awk', 'rg', 'less', 'wait', 'ls', 'wc', 'grep', 'du', 'df', 'date', 'sleep', 'file', 'stat', 'pwd', 'which', 'open', 'say', 'chmod', 'touch'])
+const WORD = String.raw`("[^"]*"|'[^']*'|[^\s"'<>&|;()]+)`
+const STDOUT_TO = new RegExp(String.raw`(?:^|[ \t])(?:&|1)?(>>?)[ \t]*${WORD}`, 'g')
+
+/** Variables the command sets to a plain value on their own: `S=/tmp/x; …`. */
+function assignments(text: string) {
+  const vars: Record<string, string> = {}
+  const set = /(?:^|[;&|(\n])[ \t]*(?:export[ \t]+)?([A-Za-z_]\w*)=(?:"([^"$`\\]*)"|'([^']*)'|([^\s;&|'"`$\\()<>]*))(?=[ \t]*(?:[;&|)\n]|$))/g
+  for (const m of text.matchAll(set)) vars[m[1] ?? ''] = m[2] ?? m[3] ?? m[4] ?? ''
+  return vars
+}
+
+/** A redirect's target as a path, or nothing when it names no plain file. */
+function targetPath(word: string, vars: Record<string, string>, dir: string) {
+  let path = word
+  if (word.startsWith("'")) {
+    path = word.slice(1, -1)
+  } else {
+    if (word.startsWith('"')) path = word.slice(1, -1)
+    path = path.replace(/\$(?:(\w+)|\{(\w+)\})/g, (whole, a, b) => vars[a ?? b] ?? whole)
+    if (/[$`*?~\\]/.test(path)) return undefined
+  }
+  if (!path || path.startsWith('&') || /^\/dev\//.test(path)) return undefined
+  const full = path.startsWith('/') ? path : `${dir}/${path}`
+  return full.replace(/\/(?:\.\/)+/g, '/').replace(/\/{2,}/g, '/')
+}
+
+/**
+ * The file the command sends its work's output to, when that is not Claude
+ * Code's own output file: `./build.sh > build.log 2>&1`, `make &> log`,
+ * `cargo build 2>&1 | tee log`. The work is the command's last step that is
+ * not setup or a report on it, so in `gen.py > config.h && make` the output
+ * of make, not config.h, is the progress. A step whose stderr still goes to
+ * the output file (`cmd 2>&1 > log`, where cargo's progress goes) has no log.
+ */
+function logTarget(job: BuildJob): { path: string; isAppend: boolean } | undefined {
+  // Expansions are words, not steps: `${S}` is `$S`, and `$(…)`, `$((…))` or
+  // `${PIPESTATUS[0]}` stand for a value no path can be read from.
+  const text = commandText(unwrap(job.command), true)
+    .replace(/\$\{(\w+)\}/g, '$$$1')
+    .replace(/\$\(\([^()]*\)\)|\$\([^()]*\)|\$\{[^{}]*\}/g, '$$_')
+  const vars = assignments(text)
+  const dir = workDir(job)
+  let found: { path: string; isAppend: boolean } | undefined
+  for (const segment of text.split(/&&|\|\||[;\n(){}]|(?<![>&])&(?!>)/)) {
+    if (/<<HEREDOC|<<</.test(segment)) continue
+    const stages = segment.split('|')
+    const words = (stages[0] ?? '').trim().split(/\s+/).filter(w => !/^[A-Za-z_]\w*=/.test(w))
+    const first = (words[0] ?? '').replace(/^\S*\//, '')
+    if (!first || /^[<>]/.test(first) || SETUP_WORDS.has(first) || FILE_WRITERS.has(first) || REPORT_WORDS.has(first)) continue
+    // A later step of work takes over: only the last one's log counts.
+    found = undefined
+    const targets = new Map<string, boolean>()
+    for (const stage of stages) {
+      const tee = /^[ \t]*tee((?:[ \t]+-[\w-]+)*)[ \t]+([^\s-]\S*)/.exec(stage)
+      if (stage !== stages[0] && tee) {
+        const path = targetPath(tee[2] ?? '', vars, dir)
+        if (path) targets.set(path, /(?:^|\s)(?:-\w*a|--append)/.test(tee[1] ?? ''))
+        continue
+      }
+      for (const m of stage.matchAll(STDOUT_TO)) {
+        if (stage.slice(0, m.index).includes('2>&1')) continue
+        const path = targetPath(m[2] ?? '', vars, dir)
+        if (path) targets.set(path, m[1] === '>>')
+      }
+    }
+    if (targets.size === 1) {
+      const [[path, isAppend]] = [...targets]
+      if (path) found = { path, isAppend }
+    }
+  }
+  return found
+}
+
+/** Bytes this run has written: an appended log's earlier runs do not count. */
+const runBytes = (job: BuildJob) => Math.max(0, job.bytes - (job.isReadingLog && job.logAppend ? (job.logStartBytes ?? 0) : 0))
 
 /* ------------------------------------------------------------------------ */
 /* Reading its output                                                        */
@@ -570,9 +658,9 @@ function estimate(job: BuildJob, at: number): Estimate {
     const byTime = elapsed / job.expectMs
     // Output volume says how far along only roughly (a burst of warnings, a
     // silent link), so it is blended with time, and never alone says late.
-    if (job.expectBytes && job.bytes > 0 && byTime < 1) {
+    if (job.expectBytes && runBytes(job) > 0 && byTime < 1) {
       // Past last run's output it moves with time alone, never back.
-      return { f: (Math.min(1, job.bytes / job.expectBytes) + byTime) / 2, source: 'history' }
+      return { f: (Math.min(1, runBytes(job) / job.expectBytes) + byTime) / 2, source: 'history' }
     }
     return { f: byTime, source: 'history', leftMs: job.expectMs - elapsed }
   }
@@ -694,18 +782,43 @@ async function claimOutput($: Engine, job: BuildJob, at: number): Promise<string
   return claimed
 }
 
+/**
+ * Moves a job to the log it writes, once this run has written to that log
+ * (one left from an earlier run is not read) while Claude Code's own output
+ * file is still empty: output there means the work prints its progress there.
+ * An appended log is read from where it ended when the command started.
+ */
+async function toLog($: Engine, job: BuildJob): Promise<Partial<BuildJob> | undefined> {
+  if (!job.logPath || job.isReadingLog || job.bytes > 0) return undefined
+  try {
+    const stat = await $.fs.stat(job.logPath)
+    const isWritten = stat.size > (job.logAppend ? (job.logStartBytes ?? 0) : 0)
+    if (stat.kind !== 'file' || stat.isLink || !isWritten || stat.mtimeMs < job.startedAt - 1000) return undefined
+    const from = job.logAppend && stat.size >= (job.logStartBytes ?? 0) ? (job.logStartBytes ?? 0) : 0
+    return { isReadingLog: true, bytes: from, partial: undefined, goneAt: undefined }
+  } catch {
+    // Not written yet: its setup steps are still running.
+    return undefined
+  }
+}
+
 /** Reads what the job's output file gained since the last poll. */
 async function pollOutput($: Engine, job: BuildJob, at: number): Promise<Partial<BuildJob>> {
   let path = job.outputPath
+  // Its own file is still claimed when it writes a log, so no other command takes it.
   if (!path && !job.taskId) path = await claimOutput($, job, at)
+  const switched = await toLog($, job)
+  if (switched) return switched
+  if (job.isReadingLog && job.logPath) path = job.logPath
   if (!path) return {}
 
   let size: number
   try {
     size = (await $.fs.stat(path)).size
   } catch {
-    // Gone: a background command whose end was never seen.
-    return job.goneAt ? {} : { goneAt: at }
+    // Gone: a background command whose end was never seen. A log may be
+    // moved by a later step; the command's own end still ends the bar.
+    return job.goneAt || job.isReadingLog ? {} : { goneAt: at }
   }
   const change: Partial<BuildJob> = { goneAt: undefined }
   // Over its last poll, or rewritten shorter: read on, or from the top.
@@ -772,7 +885,7 @@ async function remember($: Engine, job: BuildJob, ms: number) {
     const held = (await $.store.get('history', { isVersioned: true })) as { value?: unknown; version: number }
     const history = { ...((held.value ?? {}) as Record<string, Runs>) }
     for (const [key, run] of [
-      [job.key, { bytes: job.bytes, ms }],
+      [job.key, { bytes: runBytes(job), ms }],
       [`family:${job.family}`, { bytes: 0, ms }],
     ] as const) {
       const runs = [...(history[key] ?? []), run].slice(-3)
@@ -1319,6 +1432,12 @@ export const register: Register = (on, options) => {
       grewAt: startedAt,
       lastLine: '',
       ...expectFrom(history, key, family),
+    }
+    const log = logTarget(job)
+    if (log) {
+      job.logPath = log.path
+      job.logAppend = log.isAppend || undefined
+      if (log.isAppend) job.logStartBytes = await $.fs.stat(log.path).then(f => f.size, () => 0)
     }
     await update($, jobs, list => [...list.filter(j => j.id !== job.id), job])
 
