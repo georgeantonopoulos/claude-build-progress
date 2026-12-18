@@ -391,7 +391,8 @@ function withScript(name: string, words: string[], from: number) {
 }
 
 // Runners whose own name says nothing of the work: their variants share no time.
-const GENERIC_FAMILIES = /^(?:command|(?:\S+ )+-[ce]|(?:docker|podman) (?:run|exec)|kubectl \S+|kubectl|ssh|xargs)@/
+// A sleep before them (`sleep 5; ssh host …`) leaves them as generic.
+const GENERIC_FAMILIES = /^(?:command|(?:\S+ )+-[ce]|(?:docker|podman) (?:run|exec)|kubectl \S+|kubectl|ssh|xargs)(?: after sleep [\d.]+s)?@/
 
 // Quick steps around the work: stopping an old run, editing a file, a
 // formatter, a report on the result. The command is named by the step after.

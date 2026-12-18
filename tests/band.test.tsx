@@ -1194,3 +1194,16 @@ test('a release build after a sleep still keeps apart from a debug one', async (
   await w.clock.advance(45_000)
   await running
 })
+
+test('a generic runner after a sleep still shares no history', async ($, on) => {
+  const w = world(on, {
+    runMs: 70_000,
+    history: { 'family:ssh after sleep 5s@/repo': [{ bytes: 0, ms: 600_000 }] },
+  })
+  await start($)
+  const running = bash($, 'sleep 5; ssh host ./work.sh')
+  await w.clock.advance(30_000)
+  expect(await bandText($)).not.toMatch(/from past runs/)
+  await w.clock.advance(45_000)
+  await running
+})
