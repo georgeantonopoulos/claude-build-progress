@@ -1,5 +1,5 @@
 /** Where a job's estimate comes from, best first. */
-export type Source = 'output' | 'crates' | 'history' | 'guess'
+export type Source = 'output' | 'crates' | 'history' | 'sleep' | 'guess'
 
 export type BuildJob = {
   /** The Bash call's tool_use id. */
@@ -36,6 +36,8 @@ export type BuildJob = {
    *  kept until it prints a newer one, and when it last printed one. */
   printed?: number
   printedAt?: number
+  /** cargo test: the current test binary's tests, and how many have ended. */
+  tests?: { total: number; done: number }
   /** The end of the output's last line, cut off by the last read. */
   partial?: string
   /** When its output file was found gone, with no end seen. */
@@ -55,6 +57,8 @@ export type BuildJob = {
   /** Earlier runs: the same command's bytes and time, or a variant's time. */
   expectBytes?: number
   expectMs?: number
+  /** The command's own `sleep`s outside any loop: it runs at least this long. */
+  sleepMs?: number
   /** True when the history is this very command's, not a variant's. */
   isExactHistory?: boolean
   /** A model's guess of the duration, asked once on a first run. */

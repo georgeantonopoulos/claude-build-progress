@@ -5,7 +5,7 @@ import type { BuildJob, Runs, Source } from '../types'
 
 // Change the tag when BuildJob's fields change: a reload then starts clean.
 const jobs = atom({ plugin: 'build-progress', key: 'jobs' } as const, [], {
-  shape: 'jobs-5',
+  shape: 'jobs-6',
 })
 // Moved on once a second while a job is shown, so the band redraws.
 const now = atom({ plugin: 'build-progress', key: 'now' } as const, 0)
@@ -234,7 +234,8 @@ const BUILD_LEADS = [
   'then',
   'else',
   'xargs',
-  'env',
+  // `env -u NAME`, `env -i`: its flags, then the command.
+  String.raw`env(?:\s+-[uCS](?:\s*[^\s-]\S*)?|\s+-[^\suCS]\w*)*`,
   'time',
   'nice',
   'nohup',
@@ -242,6 +243,9 @@ const BUILD_LEADS = [
   'xcrun',
   'npx',
   'bunx',
+  // A wrapper held in a variable, or a script under one: `$E cargo test`,
+  // `$T/env.sh cargo clippy`.
+  String.raw`\$\{?\w+\}?(?:\/[\w.-]+)*`,
   String.raw`caffeinate(?:\s+-\w+)*`,
   String.raw`timeout\s+\S+`,
   String.raw`rustup\s+run\s+\S+`,
@@ -268,6 +272,9 @@ const BUILD = new RegExp(
 // What an interrupted run's error text starts with; a build's own output
 // ("error: aborting due to 2 previous errors") must not count.
 const INTERRUPTED = /^\s*(?:\[?Request interrupted|Interrupted|Command (?:was )?(?:interrupted|cancell?ed|aborted))/i
+
+/** libtest: `running 120 tests` (a total), `test a::b ... ok` (one done). */
+const TEST_LINES = /^running (\d+) tests?\r?$|^test \S.* \.\.\. (?:ok|FAILED|ignored)\b/gm
 
 /** `Compiling name v1.2.3` (or `Checking`), with ` (path)` after it for the project's own crates. */
 const COMPILING = /^\s*(?:Compiling|Checking) (\S+ v\S+)( \()?/gm
@@ -384,57 +391,114 @@ function withScript(name: string, words: string[], from: number) {
 }
 
 // Runners whose own name says nothing of the work: their variants share no time.
-const GENERIC_FAMILIES = /^(?:command|(?:\S+ )+-[ce]|(?:docker|podman) (?:run|exec)|kubectl \S+|kubectl|ssh|xargs)@/
+// A sleep before them (`sleep 5; ssh host …`) leaves them as generic.
+const GENERIC_FAMILIES = /^(?:command|(?:\S+ )+-[ce]|(?:docker|podman) (?:run|exec)|kubectl \S+|kubectl|ssh|xargs)(?: after sleep [\d.]+s)?@/
+
+// Quick steps around the work: stopping an old run, editing a file, a
+// formatter, a report on the result. The command is named by the step after.
+const QUICK_WORDS = new Set(['kill', 'pkill', 'killall', 'pgrep', 'cargo fmt', 'gh pr', 'git add', 'git commit', 'git status', 'git diff', 'git log', 'git show', 'git rev-parse'])
+const isQuick = (name: string) => QUICK_WORDS.has(name) || REPORT_WORDS.has(name) || FILE_WRITERS.has(name)
 
 function program(command: string) {
   const text = plain(command)
   const build = BUILD.exec(text)?.[1]
   if (build) return build.replace(/\s+[+-]\S*/g, '').replace(/\s+/g, ' ').replace(/^\S*\//, '')
+  let first: string | undefined
   for (const segment of text.split(/[;&|(){}\n]+/)) {
-    const words = segment.trim().split(/\s+/).filter(Boolean)
-    while (words.length > 0) {
-      const word = words[0] ?? ''
-      const base = word.replace(/^\S*\//, '')
-      if (/^[A-Za-z_]\w*=/.test(word) || /^-/.test(word)) {
-        words.shift()
-      } else if (PREFIX_WORDS.has(base) || (base === 'rustup' && words[1] === 'run')) {
-        words.splice(0, base === 'rustup' ? 3 : 1)
-        const valueFlags = PREFIX_VALUE_FLAGS[base] ?? []
-        while ((words[0] ?? '').startsWith('-')) {
-          const flag = words.shift() ?? ''
-          if (valueFlags.includes(flag)) words.shift()
-        }
-        if (base === 'timeout') words.shift()
-      } else {
-        break
-      }
-    }
-    const first = words[0]
-    if (!first || SETUP_WORDS.has(first)) continue
-    // A script under a variable's folder (`$S/build.sh`) is named by its file;
-    // a quoted program (`"$CC" …`) or a bare variable cannot be named.
-    const isScriptInVariable = /^\$(?:\w+|\{\w+\})\/(?:[^\s$]*\/)?[\w.-]+$/.test(first)
-    if (first.startsWith('""') || (first.startsWith('$') && !isScriptInVariable)) return 'command'
-    const name = first.replace(/^\S*\//, '')
-    if (!name) return 'command'
-    // An interpreter is as many commands as it has scripts: `python train.py`
-    // and `python manage.py migrate` share no history.
-    if (INTERPRETERS.test(name)) return withScript(name, words, 1)
-    if (!SUBCOMMAND_TOOLS.has(name)) return name
-    let at = 1
-    while (/^[+-]/.test(words[at] ?? '')) at += TOOL_VALUE_FLAGS.has(words[at] ?? '') ? 2 : 1
-    if (words[at] === 'workspace') at += 2
-    const sub = words[at]
-    if (!sub || !/^[a-z][\w:.-]*$/.test(sub)) return name
-    // `npm run build`: the script names the work.
-    const script = words[at + 1]
-    if (/^(?:uv|poetry|pdm|hatch|deno)$/.test(name) && sub === 'run') return withScript(`${name} run`, words, at + 1)
-    const isPackageManager = /^(?:npm|pnpm|yarn|bun)$/.test(name)
-    return isPackageManager && /^run(?:-script)?$/.test(sub) && script && /^\w[\w:.-]*$/.test(script)
-      ? `${name} run ${script}`
-      : `${name} ${sub}`
+    const name = stepName(segment)
+    if (!name) continue
+    if (!isQuick(name)) return name
+    first ??= name
   }
-  return 'command'
+  return first ?? 'command'
+}
+
+/** The program a step of a script runs, or nothing for a setup step. */
+function stepName(segment: string): string | undefined {
+  const words = segment.trim().split(/\s+/).filter(Boolean)
+  while (words.length > 0) {
+    const word = words[0] ?? ''
+    const base = word.replace(/^\S*\//, '')
+    if (/^[A-Za-z_]\w*=/.test(word) || /^-/.test(word)) {
+      words.shift()
+    } else if (PREFIX_WORDS.has(base) || (base === 'rustup' && words[1] === 'run')) {
+      words.splice(0, base === 'rustup' ? 3 : 1)
+      const valueFlags = PREFIX_VALUE_FLAGS[base] ?? []
+      while ((words[0] ?? '').startsWith('-')) {
+        const flag = words.shift() ?? ''
+        if (valueFlags.includes(flag)) words.shift()
+      }
+      if (base === 'timeout') words.shift()
+    } else {
+      break
+    }
+  }
+  const first = words[0]
+  if (!first || SETUP_WORDS.has(first)) return undefined
+  // A script under a variable's folder (`$S/build.sh`) is named by its file;
+  // a quoted program (`"$CC" …`) or a bare variable cannot be named.
+  const isScriptInVariable = /^\$(?:\w+|\{\w+\})\/(?:[^\s$]*\/)?[\w.-]+$/.test(first)
+  if (first.startsWith('""') || (first.startsWith('$') && !isScriptInVariable)) return 'command'
+  const name = first.replace(/^\S*\//, '')
+  if (!name) return 'command'
+  // An interpreter is as many commands as it has scripts: `python train.py`
+  // and `python manage.py migrate` share no history.
+  if (INTERPRETERS.test(name)) return withScript(name, words, 1)
+  if (!SUBCOMMAND_TOOLS.has(name)) return name
+  let at = 1
+  while (/^[+-]/.test(words[at] ?? '')) at += TOOL_VALUE_FLAGS.has(words[at] ?? '') ? 2 : 1
+  if (words[at] === 'workspace') at += 2
+  const sub = words[at]
+  if (!sub || !/^[a-z][\w:.-]*$/.test(sub)) return name
+  // `npm run build`: the script names the work.
+  const script = words[at + 1]
+  if (/^(?:uv|poetry|pdm|hatch|deno)$/.test(name) && sub === 'run') return withScript(`${name} run`, words, at + 1)
+  const isPackageManager = /^(?:npm|pnpm|yarn|bun)$/.test(name)
+  return isPackageManager && /^run(?:-script)?$/.test(sub) && script && /^\w[\w:.-]*$/.test(script)
+    ? `${name} run ${script}`
+    : `${name} ${sub}`
+}
+
+/**
+ * What runs share past times with, beyond the exact command: the program,
+ * and for cargo its profile, as a release build takes several times a debug
+ * one. Packages and test filters are left out: in a large workspace's
+ * runs, splitting by them left most runs with no history and estimated no
+ * better.
+ */
+function familyOf(command: string, name: string) {
+  // `sleep 600; gh pr view` and `sleep 60; gh pr view` are not one family.
+  const sleep = sleepMs(command)
+  const after = sleep ? ` after sleep ${sleep / 1000}s` : ''
+  return `${name}${cargoProfile(command, name)}${after}`
+}
+
+/** ` --release` or ` --profile name` for a cargo step built that way, else nothing. */
+function cargoProfile(command: string, name: string) {
+  if (!name.startsWith('cargo ')) return ''
+  const step = new RegExp(String.raw`(?:^|[;&|({\n\s])cargo\s+(?:[+-]\S*\s+)*${name.slice(6)}(?![\w-])([^;&|()\n]*)`).exec(plain(command))
+  // Its own flags only: after a lone `--` they are the program's or the tests'.
+  const args = ` ${(step?.[1] ?? '').split(/\s--(?=\s|$)/)[0]} `
+  const profile = /\s--profile[=\s]+([\w-]+)/.exec(args)?.[1] ?? (/\s(?:--release|-r)\s/.test(args) ? 'release' : undefined)
+  if (!profile || profile === 'dev') return ''
+  return profile === 'release' ? ' --release' : ` --profile ${profile}`
+}
+
+/**
+ * How long the command's own `sleep`s take, outside any loop: `sleep 540; gh
+ * pr view` runs at least nine minutes. A loop's sleeps repeat an unknown
+ * number of times, so a command with one says nothing.
+ */
+function sleepMs(command: string) {
+  const text = plain(command)
+  if (/(?:^|[;&|(\n\s])(?:for|while|until|select)\s/.test(text)) return undefined
+  let ms = 0
+  // Only sleeps that always run in the foreground: not after `||` (they run
+  // only when a step fails), in a pipe, or sent off with a lone `&`.
+  for (const m of text.matchAll(/(?:^|;|&&|\n|\()[ \t]*sleep[ \t]+(\d+(?:\.\d+)?)([smh]?)(?=[ \t]*(?:;|&&|\|\||\)|\n|$))/g)) {
+    ms += Number(m[1]) * ({ s: 1000, m: 60_000, h: 3_600_000 }[m[2] || 's'] ?? 1000)
+  }
+  return ms >= SHOW_AFTER_MS ? ms : undefined
 }
 
 const normalise = (command: string) => command.replace(/\s+/g, ' ').trim().slice(0, 300)
@@ -667,7 +731,12 @@ function estimate(job: BuildJob, at: number): Estimate {
   const share = crateShare(job)
   // Never backwards: a registry crate seen late widens the count.
   if (share !== undefined) return { f: Math.max(share, job.crateFloor ?? 0), source: 'crates' }
-  if (job.expectMs) return { f: elapsed / job.expectMs, source: 'history', leftMs: job.expectMs - elapsed }
+  // A variant's past runs, never shorter than the command's own sleeps.
+  const expectMs = Math.max(job.expectMs ?? 0, job.sleepMs ?? 0)
+  if (expectMs) {
+    const source = expectMs === job.expectMs ? 'history' : 'sleep'
+    return { f: elapsed / expectMs, source, leftMs: expectMs - elapsed }
+  }
   if (job.guessMs) return { f: elapsed / job.guessMs, source: 'guess', leftMs: job.guessMs - elapsed }
   return {}
 }
@@ -683,6 +752,7 @@ const SOURCE_WORDS: Record<Source, string> = {
   output: 'from its output',
   crates: 'by crates',
   history: 'from past runs',
+  sleep: 'from its sleep',
   guess: 'rough guess',
 }
 
@@ -855,7 +925,16 @@ async function pollOutput($: Engine, job: BuildJob, at: number): Promise<Partial
     change.sawDependency = sawDependency
   }
 
-  const printed = printedProgress(tail, change.mediaSeconds)
+  // cargo test: each test binary says how many tests it runs, then a line
+  // per test as it ends. Only whole lines count, each read once. The counts
+  // add up across binaries, so the next binary never restarts the bar at 0.
+  let tests = start === 0 && job.bytes > 0 ? undefined : job.tests
+  for (const [, total] of chunk.slice(0, cut + 1).replace(ANSI, '').matchAll(TEST_LINES)) {
+    tests = total ? { total: (tests?.total ?? 0) + Number(total), done: tests?.done ?? 0 } : tests && { ...tests, done: tests.done + 1 }
+  }
+  if (tests !== job.tests) change.tests = tests
+  const counted = tests && tests.total >= 2 && tests.done > 0 ? Math.min(1, tests.done / tests.total) : undefined
+  const printed = printedProgress(tail, change.mediaSeconds) ?? (tests !== job.tests ? counted : undefined)
   if (printed !== undefined) {
     change.printed = printed
     change.printedAt = at
@@ -1417,7 +1496,7 @@ export const register: Register = (on, options) => {
     const name = program(e.command)
     // The same command in another folder is another project.
     const key = `${normalise(e.command)}@${cwd}`
-    const family = `${name}@${cwd}`
+    const family = `${familyOf(e.command, name)}@${cwd}`
     const description = (e as { description?: string }).description?.trim()
     const job: BuildJob = {
       id: e.tool_use_id,
@@ -1432,6 +1511,7 @@ export const register: Register = (on, options) => {
       grewAt: startedAt,
       lastLine: '',
       ...expectFrom(history, key, family),
+      sleepMs: sleepMs(e.command),
     }
     const log = logTarget(job)
     if (log) {
@@ -1569,6 +1649,8 @@ export const register: Register = (on, options) => {
             // A time estimate that ran out says nothing more about how far
             // along it is: no 99%, just how long it usually takes.
             detail += ` · past its usual ~${duration(job.expectMs)} (${from})`
+          } else if (f >= 1 && source === 'sleep' && job.sleepMs) {
+            detail += ` · past its sleep of ${duration(job.sleepMs)}`
           } else if (f >= 1 && source === 'guess' && job.guessMs) {
             detail += ` · past the guess of ~${duration(job.guessMs)} (${from})`
           } else if (f >= 1 && source === 'crates') {
