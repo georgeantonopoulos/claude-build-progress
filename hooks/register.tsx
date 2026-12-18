@@ -468,13 +468,19 @@ function stepName(segment: string): string | undefined {
 function familyOf(command: string, name: string) {
   // `sleep 600; gh pr view` and `sleep 60; gh pr view` are not one family.
   const sleep = sleepMs(command)
-  if (sleep) return `${name} after sleep ${sleep / 1000}s`
-  if (!name.startsWith('cargo ')) return name
+  const after = sleep ? ` after sleep ${sleep / 1000}s` : ''
+  return `${name}${cargoProfile(command, name)}${after}`
+}
+
+/** ` --release` or ` --profile name` for a cargo step built that way, else nothing. */
+function cargoProfile(command: string, name: string) {
+  if (!name.startsWith('cargo ')) return ''
   const step = new RegExp(String.raw`(?:^|[;&|({\n\s])cargo\s+(?:[+-]\S*\s+)*${name.slice(6)}(?![\w-])([^;&|()\n]*)`).exec(plain(command))
   // Its own flags only: after a lone `--` they are the program's or the tests'.
   const args = ` ${(step?.[1] ?? '').split(/\s--(?=\s|$)/)[0]} `
   const profile = /\s--profile[=\s]+([\w-]+)/.exec(args)?.[1] ?? (/\s(?:--release|-r)\s/.test(args) ? 'release' : undefined)
-  return profile && profile !== 'dev' ? `${name} --${profile === 'release' ? 'release' : `profile ${profile}`}` : name
+  if (!profile || profile === 'dev') return ''
+  return profile === 'release' ? ' --release' : ` --profile ${profile}`
 }
 
 /**
@@ -486,7 +492,9 @@ function sleepMs(command: string) {
   const text = plain(command)
   if (/(?:^|[;&|(\n\s])(?:for|while|until|select)\s/.test(text)) return undefined
   let ms = 0
-  for (const m of text.matchAll(/(?:^|[;&|(\n])[ \t]*sleep[ \t]+(\d+(?:\.\d+)?)([smh]?)(?=[ \t]*(?:[;&|)\n]|$))/g)) {
+  // Only sleeps that always run in the foreground: not after `||` (they run
+  // only when a step fails), in a pipe, or sent off with a lone `&`.
+  for (const m of text.matchAll(/(?:^|;|&&|\n|\()[ \t]*sleep[ \t]+(\d+(?:\.\d+)?)([smh]?)(?=[ \t]*(?:;|&&|\|\||\)|\n|$))/g)) {
     ms += Number(m[1]) * ({ s: 1000, m: 60_000, h: 3_600_000 }[m[2] || 's'] ?? 1000)
   }
   return ms >= SHOW_AFTER_MS ? ms : undefined

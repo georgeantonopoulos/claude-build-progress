@@ -1112,7 +1112,7 @@ test("a command's own sleep sets how long it takes at least", async ($, on) => {
 test('sleeps in a loop or too short to show say nothing of the length', async ($, on) => {
   const w = world(on, { runMs: 30_000 })
   await start($)
-  for (const command of ['until [ -s out.txt ]; do sleep 15; done; cat out.txt', 'for i in $(seq 1 40); do sleep 10; done', 'sleep 1; ./slow-tool']) {
+  for (const command of ['until [ -s out.txt ]; do sleep 15; done; cat out.txt', 'for i in $(seq 1 40); do sleep 10; done', 'sleep 1; ./slow-tool', 'test -f ready || sleep 120; ./work.sh', 'sleep 60 & ./work.sh']) {
     const running = bash($, command)
     await w.clock.advance(5000)
     expect([command, await bandText($)]).not.toEqual([command, expect.stringMatching(/from its sleep/)])
@@ -1176,6 +1176,19 @@ test('sleeps of different lengths and program arguments after -- keep their own 
   await w.clock.advance(45_000)
   await running
   running = bash($, 'cargo test -- -r')
+  await w.clock.advance(30_000)
+  expect(await bandText($)).not.toMatch(/from past runs/)
+  await w.clock.advance(45_000)
+  await running
+})
+
+test('a release build after a sleep still keeps apart from a debug one', async ($, on) => {
+  const w = world(on, {
+    runMs: 70_000,
+    history: { 'family:cargo build after sleep 5s@/repo': [{ bytes: 0, ms: 600_000 }] },
+  })
+  await start($)
+  const running = bash($, 'sleep 5; cargo build --release')
   await w.clock.advance(30_000)
   expect(await bandText($)).not.toMatch(/from past runs/)
   await w.clock.advance(45_000)
