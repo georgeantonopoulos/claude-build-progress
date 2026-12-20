@@ -640,6 +640,8 @@ const PROGRESS_SHAPES: { shape: RegExp; isCount?: true }[] = [
   { shape: /^Transferred:.*?,\s*(\d{1,3})%,/ },
   // Blender `Fra:1 … | Sample 12/128` (a `|` field or the whole line)
   { shape: /(?:^|\|\s*)(?:Path Tracing )?Sample (\d+)\/(\d+)(?:\s*$|\s*\|)/, isCount: true },
+  // curl's default meter `93 1796M   93 1682M    0     0  34.3M      0  0:00:52  0:00:48  0:00:04 35.9M`: the second percentage is what was received
+  { shape: /^\s*\d{1,3}\s+[\d.]+[kMGTP]?\s+(\d{1,3})\s+[\d.]+[kMGTP]?\s+\d{1,3}\s+[\d.]+[kMGTP]?\s+[\d.]+[kMGTP]?\s+[\d.]+[kMGTP]?\s+(?:\d+:\d\d:\d\d|--:--:--)\s+(?:\d+:\d\d:\d\d|--:--:--)\s+(?:\d+:\d\d:\d\d|--:--:--)\s+[\d.]+[kMGTP]?\s*$/ },
   // cmake `[ 45%] Building`, at the start
   { shape: /^\[\s*(\d{1,3}(?:\.\d+)?)%\]/ },
   // pytest `tests/x.py ....  [ 45%]`, at the end
@@ -1342,6 +1344,24 @@ const packRgb = (rgb: number[]) =>
 
 const DEFAULT_COLOR = 0x01000000
 
+// Per bar, the share last drawn in the apps (to 1%) and the one before it:
+// the vector changes only when the share moves a whole percent, and then
+// grows from the old to the new.
+const drawnShare = new Map<string, { to: number | undefined; from: number | undefined }>()
+
+function svgShare(id: string, shown: number | undefined) {
+  const to = shown === undefined ? undefined : Math.round(shown * 100) / 100
+  const last = drawnShare.get(id)
+  if (!last) {
+    drawnShare.set(id, { to, from: undefined })
+    return { to, from: undefined }
+  }
+  if (last.to === to) return last
+  const next = { to, from: last.to }
+  drawnShare.set(id, next)
+  return next
+}
+
 /**
  * The strip for a terminal `Raster`: one thin line of light, `━` in a smooth
  * gradient, on the terminal's own background with a dim `─` track, so
@@ -1406,16 +1426,22 @@ function base64(bytes: Uint8Array) {
  * with a blurred glow and a shimmer that moves on its own, so no frames are
  * sent.
  */
-function stripSvg(f: number | undefined, status?: BuildJob['status']) {
+function stripSvg(f: number | undefined, status?: BuildJob['status'], from?: number) {
   const w = 240
   const tall = 14
-  const stops = (from: number, to: number, n = 12) =>
+  const stops = (lo: number, hi: number, n = 12) =>
     Array.from({ length: n + 1 }, (_, k) => {
-      const x = from + ((to - from) * k) / n
+      const x = lo + ((hi - lo) * k) / n
       return `<stop offset="${(k / n).toFixed(3)}" stop-color="${hex(stripRgb(x, f, 0, status))}"/>`
     }).join('')
   const lit = status ? 1 : f === undefined ? 0 : clamp01(f)
   const beam = Math.max(0, lit * (w - 4))
+  // The beam grows from where the last drawing ended to here, so a step in
+  // the share glides instead of jumping.
+  const grow = (to: number) =>
+    from !== undefined && from !== lit && !status
+      ? `<animate attributeName="width" from="${Math.max(0, from * (w - 4)).toFixed(1)}" to="${to.toFixed(1)}" dur="0.6s" fill="freeze"/>`
+      : ''
   const glowColor = hex(energyRgb(0.7, chargeAt(f, status)))
   const pulse =
     f === undefined && !status
@@ -1423,7 +1449,7 @@ function stripSvg(f: number | undefined, status?: BuildJob['status']) {
       : ''
   const shimmer =
     !status && beam > 8
-      ? `<rect x="2" y="4" width="${beam.toFixed(1)}" height="6" rx="3" fill="url(#s)" clip-path="url(#c)"/>`
+      ? `<rect x="2" y="4" width="${beam.toFixed(1)}" height="6" rx="3" fill="url(#s)" clip-path="url(#c)">${grow(beam)}</rect>`
       : ''
   return (
     `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${tall}" viewBox="0 0 ${w} ${tall}">` +
@@ -1431,11 +1457,11 @@ function stripSvg(f: number | undefined, status?: BuildJob['status']) {
     `<linearGradient id="p"><stop offset="0" stop-color="${glowColor}" stop-opacity="0"/><stop offset="1" stop-color="${glowColor}"/></linearGradient>` +
     `<linearGradient id="s" x1="-1" x2="0"><stop offset="0" stop-color="#fff" stop-opacity="0"/><stop offset="0.5" stop-color="#fff" stop-opacity="0.35"/><stop offset="1" stop-color="#fff" stop-opacity="0"/>` +
     `<animate attributeName="x1" from="-1" to="1.5" dur="2.6s" repeatCount="indefinite"/><animate attributeName="x2" from="0" to="2.5" dur="2.6s" repeatCount="indefinite"/></linearGradient>` +
-    `<clipPath id="c"><rect x="2" y="4" width="${beam.toFixed(1)}" height="6" rx="3"/></clipPath>` +
+    `<clipPath id="c"><rect x="2" y="4" width="${beam.toFixed(1)}" height="6" rx="3">${grow(beam)}</rect></clipPath>` +
     `<filter id="b" x="-10%" y="-100%" width="120%" height="300%"><feGaussianBlur stdDeviation="2.5"/></filter></defs>` +
     `<rect x="2" y="5.5" width="${w - 4}" height="3" rx="1.5" fill="${hex(mix(TRACK_WARM, TRACK_COLD, chargeAt(f, status)))}"/>` +
-    (beam > 0 ? `<rect x="2" y="3" width="${beam.toFixed(1)}" height="8" rx="4" fill="url(#g)" opacity="0.6" filter="url(#b)"/>` : '') +
-    (beam > 0 ? `<rect x="2" y="4" width="${beam.toFixed(1)}" height="6" rx="3" fill="url(#g)"/>` : '') +
+    (beam > 0 ? `<rect x="2" y="3" width="${beam.toFixed(1)}" height="8" rx="4" fill="url(#g)" opacity="0.6" filter="url(#b)">${grow(beam)}</rect>` : '') +
+    (beam > 0 ? `<rect x="2" y="4" width="${beam.toFixed(1)}" height="6" rx="3" fill="url(#g)">${grow(beam)}</rect>` : '') +
     shimmer +
     pulse +
     `</svg>`
@@ -1618,6 +1644,7 @@ export const register: Register = (on, options) => {
       j => !j.isHidden && (j.endedAt ?? Math.max(at, j.startedAt)) - j.startedAt >= SHOW_AFTER_MS,
     )
     if (e.props.hasSurvey || list.length === 0) return next(e)
+    for (const id of drawnShare.keys()) if (!list.some(j => j.id === id)) drawnShare.delete(id)
 
     const parts = $.ui.resolve(e)
     const { Box, Button, Progress, Text } = parts
@@ -1674,11 +1701,12 @@ export const register: Register = (on, options) => {
             ? job.status === 'completed' ? 'done' : job.status
             : shown === undefined ? undefined : `${Math.round(shown * 100)}%`
 
+          const share = Svg ? svgShare(job.id, shown) : { to: shown, from: undefined }
           const label = <Text weight="semibold">{job.label || 'command'}</Text>
           const strip = isPlain ? undefined : Raster ? (
             <Raster key={`strip-${job.id}`} columns={width} rows={1} cells={stripCells(shown, t, width, job.status)} />
           ) : Svg ? (
-            <Svg isInteractive source={stripSvg(shown, job.status)} alt={`${job.label || 'command'}: ${valueText ?? 'running'}`} width={240} height={14} />
+            <Svg key={`svg-${job.id}`} isInteractive source={stripSvg(share.to, job.status, share.from)} alt={`${job.label || 'command'}: ${valueText ?? 'running'}`} width={240} height={14} />
           ) : undefined
           const bar = strip ? (
             <Box gap="sm">

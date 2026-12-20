@@ -1,6 +1,6 @@
 {
   "name": "build-progress",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "A progress bar above the prompt for any long shell command Claude runs, with an estimate of the time left: read from the tool's own output, past runs, cargo's crate count, or a one-off model guess.",
   "author": {
     "name": "georgeantonopoulos",

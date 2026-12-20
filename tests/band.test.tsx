@@ -1207,3 +1207,50 @@ test('a generic runner after a sleep still shares no history', async ($, on) => 
   await w.clock.advance(45_000)
   await running
 })
+
+test("curl's own meter is read, and the app's strip changes only by whole percents", async ($, on) => {
+  const w = world(on, { runMs: 120_000 })
+  await start($)
+  const running = bash($, 'curl -L -o big.gguf https://example.com/big.gguf')
+  await w.clock.advance(1000)
+  w.write(' 40 1796M   40 718M    0     0  34.3M      0  0:00:52  0:00:20  0:00:32 35.9M\r')
+  await w.clock.advance(4000)
+  let ui = await $.ui.mount(band('desktop'))
+  expect(await ui.find({ type: 'Text', text: /^40%$/ })).toBeTruthy()
+  const svg = async () => {
+    const m = await $.ui.mount(band('desktop'))
+    const found = (await m.findAll({})).find(x => x.type === 'Svg')
+    await m.unmount()
+    return found?.props.source as string
+  }
+  await ui.unmount()
+  const first = await svg()
+  // Output grew by less than a percent: the vector is the same text.
+  w.write(' 40 1796M   40 719M    0     0  34.3M      0  0:00:52  0:00:21  0:00:31 35.9M\r')
+  await w.clock.advance(2000)
+  expect(await svg()).toBe(first)
+  // A whole percent on: it differs, and grows from where it was.
+  w.write(' 45 1796M   45 808M    0     0  34.3M      0  0:00:52  0:00:23  0:00:29 35.9M\r')
+  await w.clock.advance(2000)
+  const next = await svg()
+  expect(next).not.toBe(first)
+  expect(next).toMatch(/attributeName="width"/)
+  await w.clock.advance(120_000)
+  await running
+})
+
+test('only curl-shaped rows are read as its meter', async ($, on) => {
+  const w = world(on, { runMs: 120_000 })
+  await start($)
+  const running = bash($, 'make-report')
+  await w.clock.advance(1000)
+  w.write('1 2 3 4 5 6 7 8 9 10 11 12\r')
+  await w.clock.advance(4000)
+  expect(await bandText($)).not.toMatch(/from its output/)
+  w.write('  0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0\r')
+  w.write(' 12 1.2M   12  512k    0     0  34.3M      0  0:00:52  0:00:20  0:00:32 35.9M\r')
+  await w.clock.advance(2000)
+  expect(await bandText($)).toMatch(/from its output/)
+  await w.clock.advance(120_000)
+  await running
+})
