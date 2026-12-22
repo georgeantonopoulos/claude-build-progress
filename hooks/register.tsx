@@ -1837,7 +1837,9 @@ export const register: Register = (on, options) => {
     const rows = list.map(job => {
       const { f, source, leftMs } = estimate(job, Math.max(at, job.startedAt))
       const elapsed = (job.endedAt ?? Math.max(at, job.startedAt)) - job.startedAt
-      const from = SOURCE_WORDS[source ?? 'history']
+      // A variant's times are a looser guide than this very command's: say which.
+      const isSimilar = source === 'history' && !job.isExactHistory
+      const from = isSimilar ? 'from similar runs' : SOURCE_WORDS[source ?? 'history']
       let detail = duration(elapsed)
       if (job.status) {
         // The bar itself says done, failed or stopped; the detail says how long.
@@ -1850,7 +1852,9 @@ export const register: Register = (on, options) => {
       } else if (f >= 1 && source === 'history' && job.expectMs) {
         // A time estimate that ran out says nothing more about how far
         // along it is: no 99%, just how long it usually takes.
-        detail += ` · past its usual ~${duration(job.expectMs)} (${from})`
+        detail += isSimilar
+          ? ` · longer than similar runs (~${duration(job.expectMs)})`
+          : ` · past its usual ~${duration(job.expectMs)} (${from})`
       } else if (f >= 1 && source === 'sleep' && job.sleepMs) {
         detail += ` · past its sleep of ${duration(job.sleepMs)}`
       } else if (f >= 1 && source === 'guess' && job.guessMs) {
@@ -1882,45 +1886,69 @@ export const register: Register = (on, options) => {
         <Raster key={`strip-${job.id}`} columns={width} rows={1} cells={stripCells(shown, t, width, job.status)} />
       ) : Svg ? (
         // No alt text that changes: an image with a new one is loaded again.
-        <Box key={`svg-${job.id}`} flexShrink={0}>
+        // Centred, so never stretched by a taller row: the apps centre an image in
+        // its Box, but place an absolute one from the top, and the two would part.
+        <Box key={`svg-${job.id}`} flexShrink={0} alignSelf="center">
           <Svg source={beam.rail} alt={job.label || 'command'} width={SVG_WIDTH} height={SVG_HEIGHT} />
           <Box position="absolute" top={0} left={0} width={beam.width}>
             <Svg source={beam.source} alt="progress" width={SVG_WIDTH} height={SVG_HEIGHT} />
           </Box>
         </Box>
       ) : undefined
+      // The apps squeeze text before anything else in a row, so there the label
+      // has a line of its own.
+      const isStacked = Svg !== undefined && !isPlain
+      const share = valueText ? (
+        <Text color={job.status && job.status !== 'completed' ? '#e0644a' : energy(0.8, chargeAt(shown, job.status))} weight="semibold">
+          {valueText}
+        </Text>
+      ) : null
       const bar = strip ? (
         <Box gap="sm">
           {label}
           {strip}
-          {valueText ? (
-            <Text color={job.status && job.status !== 'completed' ? '#e0644a' : energy(0.8, chargeAt(shown, job.status))} weight="semibold">
-              {valueText}
-            </Text>
-          ) : null}
+          {share}
         </Box>
       ) : (
         <Progress label={job.label || 'command'} value={shown} valueText={valueText} color={color} />
       )
 
+      const hide = job.status ? null : (
+        <Button
+          key={`hide-${job.id}`}
+          label="Hide"
+          onPress={async () => {
+            stopGuess(job.id)
+            await update($, jobs, all =>
+              all.map(j => (j.id === job.id ? { ...j, isHidden: true } : j)),
+            )
+          }}
+        />
+      )
+
       return (
         <Box key={job.id} flexDirection="column">
-          <Box gap="sm">
-            {bar}
-            <Text dimColor>{detail}</Text>
-            {!job.status && (
-              <Button
-                key={`hide-${job.id}`}
-                label="Hide"
-                onPress={async () => {
-                  stopGuess(job.id)
-                  await update($, jobs, all =>
-                    all.map(j => (j.id === job.id ? { ...j, isHidden: true } : j)),
-                  )
-                }}
-              />
-            )}
-          </Box>
+          {isStacked ? (
+            <Box flexDirection="column">
+              <Box gap="sm">
+                <Box flexGrow={1}>{label}</Box>
+                {hide}
+              </Box>
+              <Box gap="sm" flexWrap="wrap">
+                {strip}
+                <Box gap="sm">
+                  {share}
+                  <Text dimColor>{detail}</Text>
+                </Box>
+              </Box>
+            </Box>
+          ) : (
+            <Box gap="sm">
+              {bar}
+              <Text dimColor>{detail}</Text>
+              {hide}
+            </Box>
+          )}
           {job.lastLine && !job.status ? <Text dimColor>{job.lastLine}</Text> : null}
         </Box>
       )

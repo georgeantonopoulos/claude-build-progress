@@ -190,7 +190,7 @@ test('a variant of an earlier command uses its time', async ($, on) => {
   const running = bash($, 'cargo build --release --target-dir /new')
   await w.clock.advance(50_000)
   const text = await bandText($)
-  expect(text).toMatch(/50s left \(from past runs\)/)
+  expect(text).toMatch(/50s left \(from similar runs\)/)
   expect(w.calls.model).toBe(0)
   await w.clock.advance(120_000)
   await running
@@ -808,7 +808,7 @@ test('the plain style draws a standard bar', { options: { style: 'plain' } }, as
 })
 
 test('past its usual time, a bar stops claiming a share and says the usual time', async ($, on) => {
-  const w = world(on, { runMs: 120_000, history: { 'family:make@/repo': [{ bytes: 0, ms: 40_000 }] } })
+  const w = world(on, { runMs: 120_000, history: { 'make release@/repo': [{ bytes: 0, ms: 40_000 }] } })
   await start($)
   const running = bash($, 'make release')
   await w.clock.advance(60_000)
@@ -1002,7 +1002,7 @@ test('a script run through a variable is named by its file', async ($, on) => {
   await start($)
   const running = bash($, 'S=/tmp/s1; $S/run.sh')
   await w.clock.advance(5000)
-  expect(await bandText($)).toMatch(/1m 35s left \(from past runs\)/)
+  expect(await bandText($)).toMatch(/1m 35s left \(from similar runs\)/)
   await w.clock.advance(30_000)
   await running
   expect(w.toasts.at(-1)).toBe('run.sh finished after 30s')
@@ -1069,7 +1069,7 @@ test('a release build does not take a debug build\'s time', async ($, on) => {
   await start($)
   const running = bash($, 'cargo build --release -p app')
   await w.clock.advance(20_000)
-  expect(await bandText($)).not.toMatch(/from past runs|past its usual/)
+  expect(await bandText($)).not.toMatch(/from past runs|past its usual|similar runs/)
   await w.clock.advance(120_000)
   await running
 })
@@ -1177,7 +1177,7 @@ test('sleeps of different lengths and program arguments after -- keep their own 
   await running
   running = bash($, 'cargo test -- -r')
   await w.clock.advance(30_000)
-  expect(await bandText($)).not.toMatch(/from past runs/)
+  expect(await bandText($)).not.toMatch(/from past runs|similar runs/)
   await w.clock.advance(45_000)
   await running
 })
@@ -1190,7 +1190,7 @@ test('a release build after a sleep still keeps apart from a debug one', async (
   await start($)
   const running = bash($, 'sleep 5; cargo build --release')
   await w.clock.advance(30_000)
-  expect(await bandText($)).not.toMatch(/from past runs/)
+  expect(await bandText($)).not.toMatch(/from past runs|similar runs/)
   await w.clock.advance(45_000)
   await running
 })
@@ -1203,7 +1203,7 @@ test('a generic runner after a sleep still shares no history', async ($, on) => 
   await start($)
   const running = bash($, 'sleep 5; ssh host ./work.sh')
   await w.clock.advance(30_000)
-  expect(await bandText($)).not.toMatch(/from past runs/)
+  expect(await bandText($)).not.toMatch(/from past runs|similar runs/)
   await w.clock.advance(45_000)
   await running
 })
@@ -1353,7 +1353,7 @@ async function takesPast($: Any, w: Any, command: string) {
   const text = await bandText($)
   await w.clock.advance(40_000)
   await running
-  return /from past runs/.test(text)
+  return /from (past|similar) runs/.test(text)
 }
 
 const past = (...names: string[]) => Object.fromEntries(names.map(n => [`family:${n}@/repo`, [{ bytes: 0, ms: 30_000 }]]))
@@ -1512,4 +1512,43 @@ test('a command is named by its work behind tests, loops, helpers and group flag
     await running
     expect(w.toasts.at(-1)).toBe(`${name} finished after 21s`)
   }
+})
+
+test("past a similar command's time, a bar does not call it its usual one", async ($, on) => {
+  const w = world(on, { runMs: 120_000, history: { 'family:make@/repo': [{ bytes: 0, ms: 40_000 }] } })
+  await start($)
+  const running = bash($, 'make release')
+  await w.clock.advance(20_000)
+  expect(await bandText($)).toMatch(/~20s left \(from similar runs\)/)
+  await w.clock.advance(40_000)
+  const text = await bandText($)
+  expect(text).toMatch(/longer than similar runs \(~40s\)/)
+  expect(text).not.toMatch(/usual/)
+  await w.clock.advance(120_000)
+  await running
+})
+
+test("in the apps a long label has its own line, and the strip's two layers stay together", async ($, on) => {
+  const w = world(on, { runMs: 60_000 })
+  await start($)
+  const label = 'Render the full-quality restored film'
+  const running = bash($, './make.sh', { description: label })
+  await w.clock.advance(5000)
+  const ui = await $.ui.mount(band('desktop'))
+  const all = await ui.findAll({})
+  const strip = all.find(x => x.type === 'Box' && x.props.alignSelf === 'center' && x.props.flexShrink === 0)
+  expect(strip).toBeTruthy()
+  const inside = (x: Any): Any[] => (x?.children ?? []).flatMap((c: Any) => [c, ...inside(c)])
+  const rows = all.filter(x => x.type === 'Box' && x.props.gap === 'sm').map(inside)
+  const isLabel = (c: Any) => c?.type === 'Text' && (c.children ?? []).join('') === label
+  const withStrip = rows.filter(r => r.some(c => c?.type === 'Svg'))
+  expect(withStrip.length).toBeGreaterThan(0)
+  expect(withStrip.some(r => r.some(isLabel))).toBe(false)
+  expect(rows.filter(r => r.some(isLabel) && r.some(c => c?.type === 'Button')).length).toBe(1)
+  // In a narrow window the numbers go under the strip rather than out of the card.
+  expect(all.some(x => x.type === 'Box' && x.props.flexWrap === 'wrap')).toBe(true)
+  expect(all.filter(x => x.type === 'Button').length).toBe(1)
+  await ui.unmount()
+  await w.clock.advance(60_000)
+  await running
 })
