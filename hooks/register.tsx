@@ -5,7 +5,7 @@ import type { BuildJob, Runs, Source } from '../types'
 
 // Change the tag when BuildJob's fields change: a reload then starts clean.
 const jobs = atom({ plugin: 'build-progress', key: 'jobs' } as const, [], {
-  shape: 'jobs-6',
+  shape: 'jobs-7',
 })
 // Moved on once a second while a job is shown, so the band redraws.
 const now = atom({ plugin: 'build-progress', key: 'now' } as const, 0)
@@ -25,6 +25,11 @@ const CHUNK_BYTES = 1024 * 1024
 // after a finished count, later after one part done. Silence keeps it.
 const PHASE_OVER_MS = 30_000
 const STALE_COUNT_MS = 120_000
+// The time left goes by the count's own pace once it has gained this much over
+// this long; until then, by the whole time so far.
+const PACE_SHARE = 0.05
+const PACE_MS = 3000
+const RISES_AFTER_FALL = 3
 // A foreground command's output file appears as it starts: one is only
 // claimed this soon after its command began.
 const CLAIM_WINDOW_MS = 6000
@@ -109,7 +114,7 @@ const ENDLESS = new RegExp(
 
 // Prefixes that run the command after them, and those of their flags that
 // take a value (`nice -n 10`, `env -u NAME`, `xargs -P 4`).
-const PREFIX_WORDS = new Set(['env', 'time', 'nice', 'nohup', 'sudo', 'xcrun', 'npx', 'bunx', 'caffeinate', 'do', 'then', 'else', 'xargs', 'exec', 'command', 'sh', 'bash', 'zsh', 'timeout'])
+const PREFIX_WORDS = new Set(['env', 'time', 'nice', 'nohup', 'sudo', 'xcrun', 'npx', 'bunx', 'caffeinate', 'do', 'then', 'else', 'while', 'until', '!', 'xargs', 'exec', 'command', 'sh', 'bash', 'zsh', 'timeout'])
 const PREFIX_VALUE_FLAGS: Record<string, string[]> = {
   // (`nice -n10` and `--adjustment=10` are one word each.)
   sudo: ['-u', '-g', '-C', '-D', '-h', '-p'],
@@ -139,15 +144,18 @@ const SETUP_WORDS = new Set([
   'ln',
   'test',
   '[',
+  '[[',
   'true',
   'false',
   'local',
   'read',
   'trap',
   'if',
+  'elif',
   'fi',
   'for',
-  'while',
+  'select',
+  ':',
   'done',
   'esac',
   'case',
@@ -199,6 +207,9 @@ const SUBCOMMAND_TOOLS = new Set([
   'xcrun',
   'claude',
 ])
+// Subcommands that are groups: the word after them says what is done, and
+// `claude plugin validate` takes a second where `claude plugin test` takes a minute.
+const SUBCOMMAND_GROUPS = new Set(['claude plugin', 'claude mcp', 'docker compose', 'docker buildx', 'docker image', 'podman compose', 'uv pip', 'uv tool', 'gh run', 'gh pr', 'gh release', 'gh repo', 'gh workflow', 'git lfs', 'git submodule', 'git worktree', 'aws s3', 'gcloud builds', 'gcloud run'])
 // Their flags, before the subcommand, that take a value (`git -C dir clone`).
 const TOOL_VALUE_FLAGS = new Set([
   '-C',
@@ -226,7 +237,12 @@ const TOOL_VALUE_FLAGS = new Set([
   '--tag',
   '--registry',
   '--otp',
+  '--region',
+  '--profile',
+  '--project-name',
 ])
+// Those of a group, between it and its action (`docker compose -p name up`).
+const GROUP_VALUE_FLAGS = new Set(['-p', '--env-file', '--progress', '--ansi', '--project-directory', '--parallel', '--builder', '--endpoint-url', '-R', '--repo', '--python'])
 // The heavy step of a script, preferred as its name when present.
 // Words that only lead into the real command (`sudo`, `env`, `sh -c`).
 const BUILD_LEADS = [
@@ -261,7 +277,7 @@ const BUILD_STEPS = [
   String.raw`make(?![\w-])`,
   String.raw`cmake\s+--build`,
   String.raw`ninja(?![\w-])`,
-  String.raw`docker\s+(?:buildx\s+)?build`,
+  String.raw`docker\s+(?:buildx\s+)?build(?![\w-])`,
   String.raw`(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?build(?![\w:.-])`,
   String.raw`tsc(?![\w-])`,
 ].join('|')
@@ -275,6 +291,9 @@ const INTERRUPTED = /^\s*(?:\[?Request interrupted|Interrupted|Command (?:was )?
 
 /** libtest: `running 120 tests` (a total), `test a::b ... ok` (one done). */
 const TEST_LINES = /^running (\d+) tests?\r?$|^test \S.* \.\.\. (?:ok|FAILED|ignored)\b/gm
+
+/** maven `[INFO] Building app 1.0   [3/12]`, printed as module 3 starts, far above its other output. */
+const MAVEN_MODULE = /^\[INFO\] Building .*\s\[(\d+)\/(\d+)\][ \t]*\r?$/gm
 
 /** `Compiling name v1.2.3` (or `Checking`), with ` (path)` after it for the project's own crates. */
 const COMPILING = /^\s*(?:Compiling|Checking) (\S+ v\S+)( \()?/gm
@@ -375,6 +394,8 @@ const INTERPRETERS = /^(?:python[\d.]*|node|ruby|perl|php|Rscript|julia|lua|osas
 function withScript(name: string, words: string[], from: number) {
   for (let i = from; i < words.length; i++) {
     const word = words[i] ?? ''
+    // Its script comes from a heredoc or a pipe: `python3 - <<EOF`, `node <<EOF`.
+    if (word === '-' || word.startsWith('<<')) return `${name} -`
     if (word === '-m') return words[i + 1] ? `${name} ${words[i + 1]}` : name
     if (word === '-c' || word === '-e') return `${name} ${word}`
     if (/^(?:-[WXQr]|--require|--import|--loader|--with|--python|--from)$/.test(word)) {
@@ -391,24 +412,81 @@ function withScript(name: string, words: string[], from: number) {
 }
 
 // Runners whose own name says nothing of the work: their variants share no time.
+// So do scripts given inline (`python3 - <<EOF`, `node -e`) and an interpreter
+// whose script cannot be named (`python3 "$X"`).
 // A sleep before them (`sleep 5; ssh host …`) leaves them as generic.
-const GENERIC_FAMILIES = /^(?:command|(?:\S+ )+-[ce]|(?:docker|podman) (?:run|exec)|kubectl \S+|kubectl|ssh|xargs)(?: after sleep [\d.]+s)?@/
+const GENERIC_FAMILIES = /^(?:command|(?:\S+ )+-[ce]?|(?:(?:uv|poetry|pdm|hatch) run )?(?:python[\d.]*|node|ruby|perl|php|Rscript|julia|lua|osascript)|(?:docker|podman) (?:compose )?(?:run|exec)|kubectl \S+|kubectl|ssh|xargs)(?: after sleep [\d.]+s)?@/
 
 // Quick steps around the work: stopping an old run, editing a file, a
 // formatter, a report on the result. The command is named by the step after.
-const QUICK_WORDS = new Set(['kill', 'pkill', 'killall', 'pgrep', 'cargo fmt', 'gh pr', 'git add', 'git commit', 'git status', 'git diff', 'git log', 'git show', 'git rev-parse'])
-const isQuick = (name: string) => QUICK_WORDS.has(name) || REPORT_WORDS.has(name) || FILE_WRITERS.has(name)
+// An inline script is most often such an edit, so it only names a command
+// that does nothing else.
+const QUICK_WORDS = new Set(['kill', 'pkill', 'killall', 'pgrep', 'cargo fmt', 'claude plugin validate', 'gh pr', 'git add', 'git commit', 'git status', 'git diff', 'git log', 'git show', 'git rev-parse', 'git branch', 'seq', 'cut', 'sort', 'uniq', 'tr', 'diff', 'cmp', 'jq', 'basename', 'dirname', 'realpath', 'mktemp', 'ps', 'md5', 'xmllint'])
+const isInline = (name: string) => / -[ce]?$/.test(name)
+const isQuick = (name: string) =>
+  isInline(name) || QUICK_WORDS.has(name) || QUICK_WORDS.has(name.split(' ').slice(0, 2).join(' ')) || REPORT_WORDS.has(name) || FILE_WRITERS.has(name)
+
+// A helper's body that runs its arguments: `"$@"` (blanked to `""`) where a
+// command starts, or after words that run one (`timeout 60 "$@"`).
+const RUNS_ARGUMENTS = /(?:^|[;&|\n(]|\s(?:do|then|else|if|while|until|!)\s)\s*(?:(?:timeout\s+\S+|env(?:\s+\w+=\S*)*|nice(?:\s+-n\s*\d+)?|eval|exec|command|nohup|time)\s+)*(?:""|\$[@*])(?=[\s;&|)]|$)/
+
+/** A script without the functions it defines (`go() { … }`, `function go { … }`), their bodies, and
+ * their names, each with how many arguments it shifts off before it runs the
+ * rest, or nothing when it does not run them. */
+function withoutHelpers(text: string) {
+  const helpers = new Map<string, number | undefined>()
+  let rest = ''
+  let bodies = ''
+  let from = 0
+  const open = /(?:^|(?<=[\s;&|({]))(?:function[ \t]+([\w-]+)[ \t]*(?:\(\))?|([\w-]+)[ \t]*\(\))\s*\{/g
+  for (let m = open.exec(text); m; m = open.exec(text)) {
+    const helper = m[1] ?? m[2] ?? ''
+    let depth = 1
+    let end = open.lastIndex
+    while (end < text.length && depth > 0) {
+      depth += text[end] === '{' ? 1 : text[end] === '}' ? -1 : 0
+      end += 1
+    }
+    rest += text.slice(from, m.index)
+    const body = text.slice(open.lastIndex, depth === 0 ? end - 1 : end)
+    if (RUNS_ARGUMENTS.test(body)) helpers.set(helper, body.match(/(?:^|[;&|\s])shift(?=[\s;&|]|$)/g)?.length ?? 0)
+    else helpers.set(helper, undefined)
+    bodies += `${body}\n`
+    from = open.lastIndex = end
+  }
+  return { rest: rest + text.slice(from), bodies, helpers }
+}
 
 function program(command: string) {
   const text = plain(command)
-  const build = BUILD.exec(text)?.[1]
-  if (build) return build.replace(/\s+[+-]\S*/g, '').replace(/\s+/g, ' ').replace(/^\S*\//, '')
+    // `[[ -f a && -f b ]]` is one test, not two steps.
+    .replace(/\[\[[\s\S]*?\]\]/g, '[[')
+    // `${S}` is a word, and so are `{a,b}` and `{1..9}`: none is a step.
+    .replace(/\$\{(\w+)\}/g, '$$$1')
+    .replace(/\$\{[^{}]*\}/g, '$$_')
+    .replace(/\{[^{}\s]*(?:,|\.\.)[^{}\s]*\}/g, '_')
+  const { rest, bodies, helpers } = withoutHelpers(text)
   let first: string | undefined
-  for (const segment of text.split(/[;&|(){}\n]+/)) {
-    const name = stepName(segment)
-    if (!name) continue
-    if (!isQuick(name)) return name
-    first ??= name
+  // What a helper does names the command only when nothing outside it does.
+  for (const part of [rest, bodies]) {
+    const build = BUILD.exec(part)?.[1]
+    if (build) return build.replace(/\s+[+-]\S*/g, '').replace(/\s+/g, ' ').replace(/^\S*\//, '')
+    for (const segment of part.split(/&&|[;|(){}\n]|(?<!>)&(?!>)/)) {
+      let name = stepName(segment)
+      if (name && helpers.has(name)) {
+        // `retry 3 npm test`: a helper that runs what it is given is named by
+        // that, past the arguments it shifts off first, else by its own name.
+        const shifts = helpers.get(name)
+        const words = segment.trim().split(/\s+/)
+        let at = words.indexOf(name) + 1 + (shifts ?? 0)
+        while (/^(?:\d+|-\S+)$/.test(words[at] ?? '')) at += 1
+        const given = shifts === undefined ? undefined : stepName(words.slice(at).join(' '))
+        name = shifts === undefined || (given && given !== 'command') ? given : name
+      }
+      if (!name) continue
+      if (!isQuick(name)) return name
+      first ??= name
+    }
   }
   return first ?? 'command'
 }
@@ -434,7 +512,10 @@ function stepName(segment: string): string | undefined {
     }
   }
   const first = words[0]
-  if (!first || SETUP_WORDS.has(first)) return undefined
+  // A redirect alone is what a group's output goes to: `{ …; } > out.txt`.
+  if (!first || SETUP_WORDS.has(first) || /^(?:\d*|&)>/.test(first)) return undefined
+  // `bash <<EOF`: the script is the heredoc.
+  if (first.startsWith('<<')) return 'command'
   // A script under a variable's folder (`$S/build.sh`) is named by its file;
   // a quoted program (`"$CC" …`) or a bare variable cannot be named.
   const isScriptInVariable = /^\$(?:\w+|\{\w+\})\/(?:[^\s$]*\/)?[\w.-]+$/.test(first)
@@ -453,6 +534,13 @@ function stepName(segment: string): string | undefined {
   // `npm run build`: the script names the work.
   const script = words[at + 1]
   if (/^(?:uv|poetry|pdm|hatch|deno)$/.test(name) && sub === 'run') return withScript(`${name} run`, words, at + 1)
+  if (SUBCOMMAND_GROUPS.has(`${name} ${sub}`)) {
+    // `docker compose -f a.yml up`: its flags, then what it does.
+    let next = at + 1
+    while ((words[next] ?? '').startsWith('-')) next += TOOL_VALUE_FLAGS.has(words[next] ?? '') || GROUP_VALUE_FLAGS.has(words[next] ?? '') ? 2 : 1
+    const action = words[next]
+    return action && /^[a-z][\w-]*$/.test(action) ? `${name} ${sub} ${action}` : `${name} ${sub}`
+  }
   const isPackageManager = /^(?:npm|pnpm|yarn|bun)$/.test(name)
   return isPackageManager && /^run(?:-script)?$/.test(sub) && script && /^\w[\w:.-]*$/.test(script)
     ? `${name} run ${script}`
@@ -588,8 +676,7 @@ function logTarget(job: BuildJob): { path: string; isAppend: boolean } | undefin
       }
     }
     if (targets.size === 1) {
-      const [[path, isAppend]] = [...targets]
-      if (path) found = { path, isAppend }
+      for (const [path, isAppend] of targets) found = { path, isAppend }
     }
   }
   return found
@@ -611,7 +698,9 @@ function lastLine(text: string) {
   return ''
 }
 
-const UNIT: Record<string, number> = { K: 1e3, M: 1e6, G: 1e9 }
+const UNIT: Record<string, number> = { K: 1, M: 2, G: 3, T: 4 }
+/** A size in bytes: `1.5 MB`, `1.5 MiB`. */
+const bytesOf = (size: string, unit: string, binary: string) => Number(size) * (binary ? 1024 : 1000) ** (UNIT[unit.toUpperCase()] ?? 0)
 
 const seconds = (hours: string, m: string, s: string) => Number(hours) * 3600 + Number(m) * 60 + Number(s)
 
@@ -624,6 +713,8 @@ const seconds = (hours: string, m: string, s: string) => Number(hours) * 3600 + 
 const PROGRESS_SHAPES: { shape: RegExp; isCount?: true }[] = [
   // ninja, yarn `[1/4]` (no leading zeros, so `[05/2026]` is not one)
   { shape: /^\[\s*([1-9]\d*|0)\s*\/\s*([1-9]\d*)\s*\]/, isCount: true },
+  // bazel `[1,234 / 5,678] Compiling`: with separators the spaces tell it apart
+  { shape: /^\[(\d{1,3}(?:,\d{3})*) \/ (\d{1,3}(?:,\d{3})+)\]/, isCount: true },
   // docker buildkit `#5 [3/10]`, `#7 [builder 3/10]`, `#7 [linux/amd64 builder 3/10]`
   { shape: /^#\d+\s+\[(?:[\w./:-]+\s+)*\s*(\d+)\s*\/\s*(\d+)\s*\]/, isCount: true },
   // cargo nextest `PASS [0.012s] (12/340)`, ctest `3/120 Test #3:`
@@ -646,6 +737,10 @@ const PROGRESS_SHAPES: { shape: RegExp; isCount?: true }[] = [
   { shape: /^\[\s*(\d{1,3}(?:\.\d+)?)%\]/ },
   // pytest `tests/x.py ....  [ 45%]`, at the end
   { shape: /\[\s*(\d{1,3})%\]$/ },
+  // pytest-xdist `[gw0] [ 45%] PASSED`, phpunit `..... 63 / 189 ( 33%)`, apt `Progress: [ 45%]`
+  { shape: /^\[gw\d+\]\s+\[\s*(\d{1,3})%\]/ },
+  { shape: /^(?=\S*\.)[.FEWRSDIN]+\s+\d+ \/ \d+ \(\s*(\d{1,3})%\)$/ },
+  { shape: /^Progress: \[\s*(\d{1,3})%\]/ },
   // git `Receiving objects:  45% (123/273)`
   { shape: /^(?:remote:\s+)?(?:Receiving|Resolving|Counting|Compressing|Writing|Enumerating|Unpacking|Updating) (?:objects|deltas|files):\s+(\d{1,3})%/ },
   // tqdm `45%|████▌     | 45/100`: the bar right after the `|`
@@ -673,17 +768,19 @@ function printedProgress(tail: string, mediaSeconds: number | undefined) {
     const line = lines[i] ?? ''
     const time = mediaSeconds ? /time=\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(line) : null
     if (time && mediaSeconds) return Math.min(1, seconds(time[1] ?? '0', time[2] ?? '0', time[3] ?? '0') / mediaSeconds)
-    const sized = /[━─═]{3,}\s+([\d.]+)\s*([kKMG])i?B\/([\d.]+)\s*([kKMG])i?B\b/.exec(line)
+    // pip, uv `━━━ 512.0 kB/1.2 MB`; aws s3 `Completed 1.2 MiB/3.4 GiB (…) with`
+    const sized = /(?:[━─═]{3,}|^Completed)\s+([\d.]+)\s*([kKMGT])(i?)B\/~?([\d.]+)\s*([kKMGT])(i?)B\b/.exec(line)
     if (sized) {
-      const done = Number(sized[1]) * UNIT[(sized[2] ?? 'k').toUpperCase()]!
-      const total = Number(sized[3]) * UNIT[(sized[4] ?? 'k').toUpperCase()]!
+      const done = bytesOf(sized[1] ?? '', sized[2] ?? '', sized[3] ?? '')
+      const total = bytesOf(sized[4] ?? '', sized[5] ?? '', sized[6] ?? '')
       if (total > 0 && done <= total) return done / total
     }
     for (const { shape, isCount } of PROGRESS_SHAPES) {
       const m = shape.exec(line)
       if (!m) continue
-      const value = m[2] === undefined ? Number(m[1]) / 100 : Number(m[1]) / Number(m[2])
-      if (Number.isFinite(value) && value >= 0 && value <= 1 && (!isCount || Number(m[2]) >= 2)) return value
+      const [done, total] = [m[1], m[2]].map(n => (n === undefined ? undefined : Number(n.replace(/,/g, ''))))
+      const value = total === undefined ? (done ?? NaN) / 100 : (done ?? NaN) / total
+      if (Number.isFinite(value) && value >= 0 && value <= 1 && (!isCount || (total ?? 0) >= 2)) return value
     }
   }
   return undefined
@@ -707,18 +804,30 @@ function crateShare(job: BuildJob) {
   return total && job.compiled?.length ? (job.compiled.length - 0.5) / total : undefined
 }
 
+/**
+ * The time left at the pace of the count itself, from where it was first
+ * read: a sleep, an install or a configure step before it is not part of its
+ * pace. Undefined until the count has moved enough to have one.
+ */
+function leftByPace(job: BuildJob, at: number) {
+  if (job.printed === undefined || job.countFrom === undefined || job.countAt === undefined) return undefined
+  const gained = job.printed - job.countFrom
+  const took = at - job.countAt
+  return !job.countNeeds && gained >= PACE_SHARE && took >= PACE_MS ? (took * (1 - job.printed)) / gained : undefined
+}
+
 type Estimate = {
   /** How far along, unclamped: past 1 means longer than expected. */
   f?: number
   source?: Source
-  /** Time left, where the estimate is a duration rather than a share of work. */
+  /** Time left, where it is known better than from the share and the time so far. */
   leftMs?: number
 }
 
 function estimate(job: BuildJob, at: number): Estimate {
   if (job.status) return { f: 1 }
   const elapsed = at - job.startedAt
-  if (job.printed !== undefined) return { f: job.printed, source: 'output' }
+  if (job.printed !== undefined) return { f: job.printed, source: 'output', leftMs: leftByPace(job, at) }
   // The same command's past runs beat counting crates; a variant's do not.
   if (job.isExactHistory && job.expectMs) {
     const byTime = elapsed / job.expectMs
@@ -741,6 +850,19 @@ function estimate(job: BuildJob, at: number): Estimate {
   }
   if (job.guessMs) return { f: elapsed / job.guessMs, source: 'guess', leftMs: job.guessMs - elapsed }
   return {}
+}
+
+/**
+ * The share a bar draws, or nothing where it is unknown. Past a time estimate
+ * it is unknown, and the bar sweeps instead; a count that reached its end
+ * long ago no longer says how far along the command is.
+ */
+function shownShare(job: BuildJob, at: number) {
+  const { f, source } = estimate(job, Math.max(at, job.startedAt))
+  if (f === undefined) return undefined
+  if (job.status) return Math.min(f, 1)
+  const isCountDone = source === 'output' && f >= 1 && at - (job.printedAt ?? at) >= PHASE_OVER_MS
+  return (f >= 1 && source !== 'output') || isCountDone ? undefined : Math.min(f, 0.99)
 }
 
 /** Whether an estimate may still come: shown as "estimating…" until then. */
@@ -936,10 +1058,27 @@ async function pollOutput($: Engine, job: BuildJob, at: number): Promise<Partial
   }
   if (tests !== job.tests) change.tests = tests
   const counted = tests && tests.total >= 2 && tests.done > 0 ? Math.min(1, tests.done / tests.total) : undefined
-  const printed = printedProgress(tail, change.mediaSeconds) ?? (tests !== job.tests ? counted : undefined)
+  const module = [...chunk.slice(0, cut + 1).replace(ANSI, '').matchAll(MAVEN_MODULE)].at(-1)
+  const built = module && Number(module[2]) >= 2 ? Math.min(1, (Number(module[1]) - 1) / Number(module[2])) : undefined
+  const printed = printedProgress(tail, change.mediaSeconds) ?? (tests !== job.tests ? counted : undefined) ?? built
   if (printed !== undefined) {
     change.printed = printed
     change.printedAt = at
+    // A count that starts, or starts over for a next step, has its own pace.
+    // One that fell must rise a few times first: two counts printed in turn
+    // keep falling, and the jump from one to the other is no pace.
+    if (job.printed === undefined || printed < job.printed) {
+      change.countFrom = printed
+      change.countAt = at
+      change.countNeeds = job.printed === undefined ? 0 : RISES_AFTER_FALL
+    } else if (printed > job.printed && job.countNeeds) {
+      change.countNeeds = job.countNeeds - 1
+    }
+    // Docker's stages count in turn, each its own steps: together they have no pace.
+    if (/^#\d+\s+\[/m.test(tail.replace(ANSI, ''))) {
+      change.countFrom = undefined
+      change.countAt = undefined
+    }
   } else if (job.printed !== undefined) {
     // Output went on with no count: a finished step (git's 100%, a
     // download) is over and the next source takes the bar; a step part done
@@ -1092,6 +1231,11 @@ let polledAt = 0
 let frameAt = 0
 let frameTicker: { cancel: () => void } | undefined
 const FRAME_MS = 120
+// The apps' strips: when one was last drawn, the share each bar last had, and
+// until when the clock runs for one gliding to a new share.
+let appDrawnAt = -Infinity
+let glideUntil = -Infinity
+const lastShare = new Map<string, number>()
 
 /** Applies a change to a job, if it is still running, from work that ran on its own. */
 async function patch($: Engine, id: string, change: Partial<BuildJob>) {
@@ -1203,11 +1347,22 @@ async function poll($: Engine) {
   hasMotion =
     !isPlain &&
     (await read($, jobs)).some(j => !j.status && !j.isHidden && at - j.startedAt >= SHOW_AFTER_MS - FRAME_MS * 4)
+  // In the apps it runs only while a beam glides to a share that jumped.
+  const running = isPlain ? [] : (await read($, jobs)).filter(j => !j.status && !j.isHidden)
+  for (const id of lastShare.keys()) if (!running.some(j => j.id === id)) lastShare.delete(id)
+  for (const job of running) {
+    const { source } = estimate(job, at)
+    const share = source === 'output' || source === 'crates' ? shownShare(job, at) : undefined
+    const last = lastShare.get(job.id)
+    if (share === undefined) lastShare.delete(job.id)
+    else lastShare.set(job.id, share)
+    if (share !== undefined && last !== undefined && Math.abs(share - last) >= 0.015 && at - appDrawnAt <= 2000) glideUntil = at + GLIDE_MS + FRAME_MS
+  }
   // The animation clock runs only while a running bar is being drawn.
-  const isAnimating = hasMotion && at - drawnAt <= 2000
+  const isAnimating = (hasMotion && at - drawnAt <= 2000) || at < glideUntil
   if (isAnimating && !frameTicker) {
     frameAt = at
-    frameTicker = $.clock.every(FRAME_MS, async () => {
+    const mine = $.clock.every(FRAME_MS, async () => {
       frameAt += FRAME_MS
       const next = frameAt
       try {
@@ -1215,7 +1370,13 @@ async function poll($: Engine) {
       } catch {
         // A missed frame is drawn by the next one.
       }
+      // Only a glide was moving, and it is over: rest until the next.
+      if (next >= glideUntil && next - drawnAt > 2000) {
+        mine.cancel()
+        if (frameTicker === mine) frameTicker = undefined
+      }
     })
+    frameTicker = mine
   } else if (!isAnimating && frameTicker) {
     frameTicker.cancel()
     frameTicker = undefined
@@ -1344,24 +1505,6 @@ const packRgb = (rgb: number[]) =>
 
 const DEFAULT_COLOR = 0x01000000
 
-// Per bar, the share last drawn in the apps (to 1%) and the one before it:
-// the vector changes only when the share moves a whole percent, and then
-// grows from the old to the new.
-const drawnShare = new Map<string, { to: number | undefined; from: number | undefined }>()
-
-function svgShare(id: string, shown: number | undefined) {
-  const to = shown === undefined ? undefined : Math.round(shown * 100) / 100
-  const last = drawnShare.get(id)
-  if (!last) {
-    drawnShare.set(id, { to, from: undefined })
-    return { to, from: undefined }
-  }
-  if (last.to === to) return last
-  const next = { to, from: last.to }
-  drawnShare.set(id, next)
-  return next
-}
-
 /**
  * The strip for a terminal `Raster`: one thin line of light, `━` in a smooth
  * gradient, on the terminal's own background with a dim `─` track, so
@@ -1421,51 +1564,82 @@ function base64(bytes: Uint8Array) {
   return out
 }
 
-/**
- * The strip as a vector for the desktop and mobile apps: a rounded gradient
- * with a blurred glow and a shimmer that moves on its own, so no frames are
- * sent.
+// The strip in the desktop and mobile apps, in CSS pixels.
+const SVG_WIDTH = 240
+const SVG_HEIGHT = 14
+// The beam turns from amber to blue in this many steps, each its own drawing.
+const BEAM_STEPS = 8
+
+const svgDocument = (defs: string, body: string) =>
+  `<svg xmlns="http://www.w3.org/2000/svg" width="${SVG_WIDTH}" height="${SVG_HEIGHT}" viewBox="0 0 ${SVG_WIDTH} ${SVG_HEIGHT}" preserveAspectRatio="none">` +
+  `<defs>${defs}</defs>${body}</svg>`
+
+/*
+ * The apps rebuild an interactive Svg (a frame) at every redraw of the band,
+ * so one a second, and it blinks. They keep an Svg drawn as an image for as
+ * long as nothing about it changes, its alt text included. So each drawing
+ * here is fixed and moves on its own, and progress is the width of the Box that
+ * holds the beam, which stretches to fill it. A drawing is only swapped as
+ * the colour takes a step, or the bar ends or gains or loses its estimate.
  */
-function stripSvg(f: number | undefined, status?: BuildJob['status'], from?: number) {
-  const w = 240
-  const tall = 14
-  const stops = (lo: number, hi: number, n = 12) =>
-    Array.from({ length: n + 1 }, (_, k) => {
-      const x = lo + ((hi - lo) * k) / n
-      return `<stop offset="${(k / n).toFixed(3)}" stop-color="${hex(stripRgb(x, f, 0, status))}"/>`
-    }).join('')
-  const lit = status ? 1 : f === undefined ? 0 : clamp01(f)
-  const beam = Math.max(0, lit * (w - 4))
-  // The beam grows from where the last drawing ended to here, so a step in
-  // the share glides instead of jumping.
-  const grow = (to: number) =>
-    from !== undefined && from !== lit && !status
-      ? `<animate attributeName="width" from="${Math.max(0, from * (w - 4)).toFixed(1)}" to="${to.toFixed(1)}" dur="0.6s" fill="freeze"/>`
-      : ''
-  const glowColor = hex(energyRgb(0.7, chargeAt(f, status)))
-  const pulse =
-    f === undefined && !status
-      ? `<rect x="-60" y="4" width="60" height="6" rx="3" fill="url(#p)"><animate attributeName="x" from="-60" to="${w}" dur="2.2s" repeatCount="indefinite"/></rect>`
-      : ''
+
+/** The dim track under the beam, cooling with it. */
+const RAILS = Array.from({ length: BEAM_STEPS + 1 }, (_, k) =>
+  svgDocument('', `<rect x="2" y="5.5" width="${SVG_WIDTH - 4}" height="3" rx="1.5" fill="${hex(mix(TRACK_WARM, TRACK_COLD, k / BEAM_STEPS))}"/>`),
+)
+
+/** No estimate: a pulse of light glides along the track. */
+const PULSE = svgDocument(
+  `<linearGradient id="p"><stop offset="0" stop-color="${hex(energyRgb(0.7, 0))}" stop-opacity="0"/><stop offset="1" stop-color="${hex(energyRgb(0.7, 0))}"/></linearGradient>`,
+  `<rect x="-60" y="4" width="60" height="6" rx="3" fill="url(#p)"><animate attributeName="x" from="-60" to="${SVG_WIDTH}" dur="2.2s" repeatCount="indefinite"/></rect>`,
+)
+
+/** The beam, tail to bright head, with a blurred glow and a shimmer; still once ended. */
+function beamSvg(charge: number, status?: BuildJob['status']) {
+  const stops = Array.from({ length: 13 }, (_, k) => {
+    const x = k / 12
+    const color = status ? stripRgb(x, 1, 0, status) : energyRgb(0.5 + 0.4 * Math.exp((x - 1) * 5), charge * (0.8 + 0.2 * x))
+    return `<stop offset="${x.toFixed(3)}" stop-color="${hex(color)}"/>`
+  }).join('')
+  // Ends drawn long, as a running beam is squeezed into its share of the track.
+  const round = status ? 3 : 9
+  const line = `x="2" width="${SVG_WIDTH - 4}" rx="${round}"`
   const shimmer =
-    !status && beam > 8
-      ? `<rect x="2" y="4" width="${beam.toFixed(1)}" height="6" rx="3" fill="url(#s)" clip-path="url(#c)">${grow(beam)}</rect>`
-      : ''
-  return (
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${tall}" viewBox="0 0 ${w} ${tall}">` +
-    `<defs><linearGradient id="g">${stops(0, lit || 0.001)}</linearGradient>` +
-    `<linearGradient id="p"><stop offset="0" stop-color="${glowColor}" stop-opacity="0"/><stop offset="1" stop-color="${glowColor}"/></linearGradient>` +
     `<linearGradient id="s" x1="-1" x2="0"><stop offset="0" stop-color="#fff" stop-opacity="0"/><stop offset="0.5" stop-color="#fff" stop-opacity="0.35"/><stop offset="1" stop-color="#fff" stop-opacity="0"/>` +
-    `<animate attributeName="x1" from="-1" to="1.5" dur="2.6s" repeatCount="indefinite"/><animate attributeName="x2" from="0" to="2.5" dur="2.6s" repeatCount="indefinite"/></linearGradient>` +
-    `<clipPath id="c"><rect x="2" y="4" width="${beam.toFixed(1)}" height="6" rx="3">${grow(beam)}</rect></clipPath>` +
-    `<filter id="b" x="-10%" y="-100%" width="120%" height="300%"><feGaussianBlur stdDeviation="2.5"/></filter></defs>` +
-    `<rect x="2" y="5.5" width="${w - 4}" height="3" rx="1.5" fill="${hex(mix(TRACK_WARM, TRACK_COLD, chargeAt(f, status)))}"/>` +
-    (beam > 0 ? `<rect x="2" y="3" width="${beam.toFixed(1)}" height="8" rx="4" fill="url(#g)" opacity="0.6" filter="url(#b)">${grow(beam)}</rect>` : '') +
-    (beam > 0 ? `<rect x="2" y="4" width="${beam.toFixed(1)}" height="6" rx="3" fill="url(#g)">${grow(beam)}</rect>` : '') +
-    shimmer +
-    pulse +
-    `</svg>`
+    `<animate attributeName="x1" from="-1" to="1.5" dur="2.6s" repeatCount="indefinite"/><animate attributeName="x2" from="0" to="2.5" dur="2.6s" repeatCount="indefinite"/></linearGradient>`
+  return svgDocument(
+    `<linearGradient id="g">${stops}</linearGradient><filter id="b" x="-10%" y="-100%" width="120%" height="300%"><feGaussianBlur stdDeviation="2.5"/></filter>${status ? '' : shimmer}`,
+    `<rect ${line} y="3" height="8" ry="4" fill="url(#g)" opacity="0.6" filter="url(#b)"/>` +
+      `<rect ${line} y="4" height="6" ry="3" fill="url(#g)"/>` +
+      (status ? '' : `<rect ${line} y="4" height="6" ry="3" fill="url(#s)"/>`),
   )
+}
+
+const BEAMS = Array.from({ length: BEAM_STEPS + 1 }, (_, k) => beamSvg(k / BEAM_STEPS))
+const ENDED = { completed: beamSvg(1, 'completed'), failed: beamSvg(0, 'failed'), stopped: beamSvg(0, 'stopped') }
+
+// Per bar, the move its beam is making: a counted share that jumps is glided
+// to over a few redraws, as the apps move a Box at once. A share of the time
+// moves by itself, a little every second, and is drawn as it is.
+const GLIDE_MS = 600
+const glides = new Map<string, { from: number; to: number; at: number }>()
+
+/** The share to draw at `at` on the way to `to`, and whether it has arrived. */
+function glideTo(id: string, to: number, at: number) {
+  const last = glides.get(id) ?? { from: to, to, at: at - GLIDE_MS }
+  const drawn = last.from + (last.to - last.from) * smoothstep(0, GLIDE_MS, at - last.at)
+  if (last.to !== to || !glides.has(id)) glides.set(id, { from: drawn, to, at: last.to === to ? last.at : at })
+  return last.to === to ? { drawn, isThere: at - last.at >= GLIDE_MS } : { drawn, isThere: false }
+}
+
+/** What a strip is made of: its track, what lies on it, and how wide that Box is. */
+function beamAt(shown: number | undefined, status?: BuildJob['status']) {
+  const step = Math.round(chargeAt(shown, status) * BEAM_STEPS)
+  const rail = RAILS[step] ?? ''
+  if (status) return { rail, source: ENDED[status], width: '100%' }
+  if (shown === undefined) return { rail, source: PULSE, width: '100%' }
+  // A Box's width takes whole percents only.
+  return { rail, source: BEAMS[step] ?? PULSE, width: `${Math.round(clamp01(shown) * 100)}%` }
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1526,7 +1700,7 @@ export const register: Register = (on, options) => {
     const description = (e as { description?: string }).description?.trim()
     const job: BuildJob = {
       id: e.tool_use_id,
-      label: (description ? (description.length > 60 ? `${description.slice(0, 59)}…` : description) : name) || 'command',
+      label: (description ? (description.length > 60 ? `${description.slice(0, 59)}…` : description) : name.replace(/ -$/, '')) || 'command',
       key,
       family,
       cwd,
@@ -1644,7 +1818,6 @@ export const register: Register = (on, options) => {
       j => !j.isHidden && (j.endedAt ?? Math.max(at, j.startedAt)) - j.startedAt >= SHOW_AFTER_MS,
     )
     if (e.props.hasSurvey || list.length === 0) return next(e)
-    for (const id of drawnShare.keys()) if (!list.some(j => j.id === id)) drawnShare.delete(id)
 
     const parts = $.ui.resolve(e)
     const { Box, Button, Progress, Text } = parts
@@ -1653,98 +1826,107 @@ export const register: Register = (on, options) => {
     const Svg = e.surface !== 'terminal' ? (parts as { Svg?: ElementConstructor<SvgProps> }).Svg : undefined
     if (Raster && list.some(j => !j.status)) drawnAt = Math.max(polledAt, at - FRAME_MS)
     // Reading `frame` subscribes the energy bars to the animation clock.
-    const t = isPlain ? 0 : Math.max(await read($, frame), at) / 1000
+    // The apps' drawings move on their own, so only the terminal redraws for it.
+    const t = isPlain || !Raster ? 0 : Math.max(await read($, frame), at) / 1000
+    for (const id of glides.keys()) if (!list.some(j => j.id === id)) glides.delete(id)
+    if (Svg && !isPlain) appDrawnAt = at
+    let isGliding = false
     const columns = e.props.bodyColumns ?? 100
     const width = columns >= 130 ? 32 : columns >= 100 ? 24 : 14
 
-    return (
-      <Box flexDirection="column">
-        {list.map(job => {
-          const { f, source, leftMs } = estimate(job, Math.max(at, job.startedAt))
-          const elapsed = (job.endedAt ?? Math.max(at, job.startedAt)) - job.startedAt
-          const from = SOURCE_WORDS[source ?? 'history']
-          let detail = duration(elapsed)
-          if (job.status) {
-            // The bar itself says done, failed or stopped; the detail says how long.
-            detail = `${job.status === 'completed' ? 'in' : 'after'} ${detail}`
-          } else if (f === undefined) {
-            if (isEstimating(job, at)) detail += ' · estimating…'
-          } else if (f >= 1 && source === 'output') {
-            // The tool says it is done with its count: linking, cleaning up.
-            detail += ` · finishing… (${from})`
-          } else if (f >= 1 && source === 'history' && job.expectMs) {
-            // A time estimate that ran out says nothing more about how far
-            // along it is: no 99%, just how long it usually takes.
-            detail += ` · past its usual ~${duration(job.expectMs)} (${from})`
-          } else if (f >= 1 && source === 'sleep' && job.sleepMs) {
-            detail += ` · past its sleep of ${duration(job.sleepMs)}`
-          } else if (f >= 1 && source === 'guess' && job.guessMs) {
-            detail += ` · past the guess of ~${duration(job.guessMs)} (${from})`
-          } else if (f >= 1 && source === 'crates') {
-            detail += ` · more crates than counted (${from})`
-          } else if (f >= 1) {
-            detail += ` · taking longer than expected (${from})`
-          } else if (leftMs !== undefined) {
-            detail += ` · ~${duration(leftMs)} left (${from})`
-          } else if (f > 0.03) {
-            detail += ` · ~${duration((elapsed * (1 - f)) / f)} left (${from})`
-          } else {
-            detail += ` (${from})`
-          }
-          // Past a time estimate the share is unknown: the bar sweeps instead.
-          // A count that reached its end long ago no longer says how far along.
-          const isCountDone = source === 'output' && f !== undefined && f >= 1 && at - (job.printedAt ?? at) >= PHASE_OVER_MS
-          const isOverrun = !job.status && f !== undefined && ((f >= 1 && source !== 'output') || isCountDone)
-          const shown = f === undefined || isOverrun ? undefined : Math.min(f, job.status ? 1 : 0.99)
-          const color = job.status === 'completed' ? 'success' : job.status ? 'error' : undefined
-          const valueText = job.status
-            ? job.status === 'completed' ? 'done' : job.status
-            : shown === undefined ? undefined : `${Math.round(shown * 100)}%`
+    const rows = list.map(job => {
+      const { f, source, leftMs } = estimate(job, Math.max(at, job.startedAt))
+      const elapsed = (job.endedAt ?? Math.max(at, job.startedAt)) - job.startedAt
+      const from = SOURCE_WORDS[source ?? 'history']
+      let detail = duration(elapsed)
+      if (job.status) {
+        // The bar itself says done, failed or stopped; the detail says how long.
+        detail = `${job.status === 'completed' ? 'in' : 'after'} ${detail}`
+      } else if (f === undefined) {
+        if (isEstimating(job, at)) detail += ' · estimating…'
+      } else if (f >= 1 && source === 'output') {
+        // The tool says it is done with its count: linking, cleaning up.
+        detail += ` · finishing… (${from})`
+      } else if (f >= 1 && source === 'history' && job.expectMs) {
+        // A time estimate that ran out says nothing more about how far
+        // along it is: no 99%, just how long it usually takes.
+        detail += ` · past its usual ~${duration(job.expectMs)} (${from})`
+      } else if (f >= 1 && source === 'sleep' && job.sleepMs) {
+        detail += ` · past its sleep of ${duration(job.sleepMs)}`
+      } else if (f >= 1 && source === 'guess' && job.guessMs) {
+        detail += ` · past the guess of ~${duration(job.guessMs)} (${from})`
+      } else if (f >= 1 && source === 'crates') {
+        detail += ` · more crates than counted (${from})`
+      } else if (f >= 1) {
+        detail += ` · taking longer than expected (${from})`
+      } else if (leftMs !== undefined) {
+        detail += ` · ~${duration(leftMs)} left (${from})`
+      } else if (f > 0.03) {
+        detail += ` · ~${duration((elapsed * (1 - f)) / f)} left (${from})`
+      } else {
+        detail += ` (${from})`
+      }
+      const shown = shownShare(job, at)
+      const color = job.status === 'completed' ? 'success' : job.status ? 'error' : undefined
+      const valueText = job.status
+        ? job.status === 'completed' ? 'done' : job.status
+        : shown === undefined ? undefined : `${Math.round(shown * 100)}%`
 
-          const share = Svg ? svgShare(job.id, shown) : { to: shown, from: undefined }
-          const label = <Text weight="semibold">{job.label || 'command'}</Text>
-          const strip = isPlain ? undefined : Raster ? (
-            <Raster key={`strip-${job.id}`} columns={width} rows={1} cells={stripCells(shown, t, width, job.status)} />
-          ) : Svg ? (
-            <Svg key={`svg-${job.id}`} isInteractive source={stripSvg(share.to, job.status, share.from)} alt={`${job.label || 'command'}: ${valueText ?? 'running'}`} width={240} height={14} />
-          ) : undefined
-          const bar = strip ? (
-            <Box gap="sm">
-              {label}
-              {strip}
-              {valueText ? (
-                <Text color={job.status && job.status !== 'completed' ? '#e0644a' : energy(0.8, chargeAt(shown, job.status))} weight="semibold">
-                  {valueText}
-                </Text>
-              ) : null}
-            </Box>
-          ) : (
-            <Progress label={job.label || 'command'} value={shown} valueText={valueText} color={color} />
-          )
+      const isCounted = source === 'output' || source === 'crates'
+      if (!isCounted) glides.delete(job.id)
+      const glide = Svg && isCounted && shown !== undefined && !job.status ? glideTo(job.id, shown, at) : undefined
+      if (glide && !glide.isThere) isGliding = true
+      const beam = beamAt(glide?.drawn ?? shown, job.status)
+      const label = <Text weight="semibold">{job.label || 'command'}</Text>
+      const strip = isPlain ? undefined : Raster ? (
+        <Raster key={`strip-${job.id}`} columns={width} rows={1} cells={stripCells(shown, t, width, job.status)} />
+      ) : Svg ? (
+        // No alt text that changes: an image with a new one is loaded again.
+        <Box key={`svg-${job.id}`} flexShrink={0}>
+          <Svg source={beam.rail} alt={job.label || 'command'} width={SVG_WIDTH} height={SVG_HEIGHT} />
+          <Box position="absolute" top={0} left={0} width={beam.width}>
+            <Svg source={beam.source} alt="progress" width={SVG_WIDTH} height={SVG_HEIGHT} />
+          </Box>
+        </Box>
+      ) : undefined
+      const bar = strip ? (
+        <Box gap="sm">
+          {label}
+          {strip}
+          {valueText ? (
+            <Text color={job.status && job.status !== 'completed' ? '#e0644a' : energy(0.8, chargeAt(shown, job.status))} weight="semibold">
+              {valueText}
+            </Text>
+          ) : null}
+        </Box>
+      ) : (
+        <Progress label={job.label || 'command'} value={shown} valueText={valueText} color={color} />
+      )
 
-          return (
-            <Box key={job.id} flexDirection="column">
-              <Box gap="sm">
-                {bar}
-                <Text dimColor>{detail}</Text>
-                {!job.status && (
-                  <Button
-                    key={`hide-${job.id}`}
-                    label="Hide"
-                    onPress={async () => {
-                      stopGuess(job.id)
-                      await update($, jobs, all =>
-                        all.map(j => (j.id === job.id ? { ...j, isHidden: true } : j)),
-                      )
-                    }}
-                  />
-                )}
-              </Box>
-              {job.lastLine && !job.status ? <Text dimColor>{job.lastLine}</Text> : null}
-            </Box>
-          )
-        })}
-      </Box>
-    )
+      return (
+        <Box key={job.id} flexDirection="column">
+          <Box gap="sm">
+            {bar}
+            <Text dimColor>{detail}</Text>
+            {!job.status && (
+              <Button
+                key={`hide-${job.id}`}
+                label="Hide"
+                onPress={async () => {
+                  stopGuess(job.id)
+                  await update($, jobs, all =>
+                    all.map(j => (j.id === job.id ? { ...j, isHidden: true } : j)),
+                  )
+                }}
+              />
+            )}
+          </Box>
+          {job.lastLine && !job.status ? <Text dimColor>{job.lastLine}</Text> : null}
+        </Box>
+      )
+    })
+    // Reading `frame` subscribes the band to the clock, for as long as a beam glides.
+    if (isGliding) await read($, frame)
+    return <Box flexDirection="column">{rows}</Box>
   })
 }

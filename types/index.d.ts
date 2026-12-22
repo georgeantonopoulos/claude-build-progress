@@ -36,6 +36,12 @@ export type BuildJob = {
    *  kept until it prints a newer one, and when it last printed one. */
   printed?: number
   printedAt?: number
+  /** Where that count was when first read, and when: the time left goes by its
+   *  pace since then, not by the steps before it. */
+  countFrom?: number
+  countAt?: number
+  /** How many more times it must rise before it has a pace: some, once it fell. */
+  countNeeds?: number
   /** cargo test: the current test binary's tests, and how many have ended. */
   tests?: { total: number; done: number }
   /** The end of the output's last line, cut off by the last read. */

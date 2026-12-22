@@ -526,7 +526,7 @@ test('commands are read as a shell reads them', async ($, on) => {
     ['tsc --watch=false', 'tsc'],
     ['make run-tests', 'make'],
     ['npm run dev:build', 'npm run dev:build'],
-    ['docker compose up --detach --build', 'docker compose'],
+    ['docker compose up --detach --build', 'docker compose up'],
     ['tsc --noEmit\ngrep -w foo bar.txt', 'tsc'],
   ] as const) {
     const before = w.toasts.length
@@ -1208,33 +1208,61 @@ test('a generic runner after a sleep still shares no history', async ($, on) => 
   await running
 })
 
-test("curl's own meter is read, and the app's strip changes only by whole percents", async ($, on) => {
+test("curl's own meter is read", async ($, on) => {
   const w = world(on, { runMs: 120_000 })
   await start($)
   const running = bash($, 'curl -L -o big.gguf https://example.com/big.gguf')
   await w.clock.advance(1000)
   w.write(' 40 1796M   40 718M    0     0  34.3M      0  0:00:52  0:00:20  0:00:32 35.9M\r')
   await w.clock.advance(4000)
-  let ui = await $.ui.mount(band('desktop'))
+  const ui = await $.ui.mount(band('desktop'))
   expect(await ui.find({ type: 'Text', text: /^40%$/ })).toBeTruthy()
-  const svg = async () => {
-    const m = await $.ui.mount(band('desktop'))
-    const found = (await m.findAll({})).find(x => x.type === 'Svg')
-    await m.unmount()
-    return found?.props.source as string
-  }
   await ui.unmount()
-  const first = await svg()
-  // Output grew by less than a percent: the vector is the same text.
-  w.write(' 40 1796M   40 719M    0     0  34.3M      0  0:00:52  0:00:21  0:00:31 35.9M\r')
+  await w.clock.advance(120_000)
+  await running
+})
+
+test("the app's strip keeps its images as the numbers change: only a Box's width moves", async ($, on) => {
+  const w = world(on, { runMs: 120_000 })
+  await start($)
+  const running = bash($, 'ninja')
+  await w.clock.advance(1000)
+  w.write('[100/1000] a.o\n')
+  await w.clock.advance(3000)
+  const strip = async () => {
+    const m = await $.ui.mount(band('desktop'))
+    const all = await m.findAll({})
+    await m.unmount()
+    return {
+      svgs: all.filter(x => x.type === 'Svg').map(x => x.props),
+      width: all.find(x => x.type === 'Box' && x.props.position === 'absolute')?.props.width,
+    }
+  }
+  const first = await strip()
+  expect(first.svgs.length).toBe(2)
+  // An interactive Svg is a frame, which the apps rebuild at every redraw.
+  expect(first.svgs.some(p => p.isInteractive)).toBe(false)
+  expect(first.width).toBe('10%')
+  // Time passes, then the count moves: the very same images, a wider Box.
   await w.clock.advance(2000)
-  expect(await svg()).toBe(first)
-  // A whole percent on: it differs, and grows from where it was.
-  w.write(' 45 1796M   45 808M    0     0  34.3M      0  0:00:52  0:00:23  0:00:29 35.9M\r')
-  await w.clock.advance(2000)
-  const next = await svg()
-  expect(next).not.toBe(first)
-  expect(next).toMatch(/attributeName="width"/)
+  expect(await strip()).toEqual(first)
+  w.write('[450/1000] b.o\n')
+  await w.clock.advance(1000)
+  // It sets off from where it was, and glides there.
+  expect((await strip()).width).toBe('10%')
+  await w.clock.advance(300)
+  expect(Number.parseInt((await strip()).width as string)).toBeGreaterThan(15)
+  expect(Number.parseInt((await strip()).width as string)).toBeLessThan(40)
+  await w.clock.advance(700)
+  const later = await strip()
+  expect(later.svgs).toEqual(first.svgs)
+  expect(later.width).toBe('45%')
+  // Near its end the beam is another drawing, in blue.
+  w.write('[950/1000] c.o\n')
+  await w.clock.advance(1000)
+  await strip()
+  await w.clock.advance(1000)
+  expect((await strip()).svgs[1]?.source).not.toBe(first.svgs[1]?.source)
   await w.clock.advance(120_000)
   await running
 })
@@ -1253,4 +1281,235 @@ test('only curl-shaped rows are read as its meter', async ($, on) => {
   expect(await bandText($)).toMatch(/from its output/)
   await w.clock.advance(120_000)
   await running
+})
+
+test('the time left goes by the pace of the count, not the steps before it', async ($, on) => {
+  const w = world(on, { runMs: 200_000 })
+  await start($)
+  const running = bash($, './prepare.sh && ninja')
+  await w.clock.advance(1000)
+  w.write('preparing\n')
+  await w.clock.advance(59_000)
+  w.write('[10/100] Building a.o\n')
+  await w.clock.advance(1000)
+  // One reading has no pace yet: the whole time so far is all there is.
+  expect(await bandText($)).toMatch(/~9m \d\ds left \(from its output\)/)
+  await w.clock.advance(9000)
+  w.write('[20/100] Building b.o\n')
+  await w.clock.advance(1000)
+  // 10% in 10s: 80s for the other 80%, though a minute went by before it.
+  expect(await bandText($)).toMatch(/~1m 2\ds left \(from its output\)/)
+  await w.clock.advance(200_000)
+  await running
+})
+
+test('a next step that starts its count over has its own pace', async ($, on) => {
+  const w = world(on, { runMs: 200_000 })
+  await start($)
+  const running = bash($, './two-steps.sh')
+  await w.clock.advance(1000)
+  w.write('[10/100] one\n')
+  await w.clock.advance(50_000)
+  w.write('[90/100] one\n')
+  await w.clock.advance(1000)
+  w.write('[10/100] two\n')
+  for (const n of [13, 16, 20]) {
+    await w.clock.advance(n === 20 ? 4000 : 3000)
+    w.write(`[${n}/100] two\n`)
+  }
+  await w.clock.advance(1000)
+  // 10% in about 10s, not 80% in 50s.
+  expect(await bandText($)).toMatch(/~1m [23]\ds left \(from its output\)/)
+  await w.clock.advance(200_000)
+  await running
+})
+
+for (const [line, share] of [
+  ['[1,234 / 4,936] Compiling src/main.cc; 3s linux-sandbox', '25%'],
+  ['[gw3] [ 45%] PASSED tests/test_a.py::test_b', '45%'],
+  ['...............F.....S......................................... 63 / 189 ( 33%)', '33%'],
+  ['Progress: [ 45%]', '45%'],
+  ['Completed 512.0 MiB/1.0 GiB (120.3 MiB/s) with 1 file(s) remaining', '50%'],
+] as const) {
+  test(`counts are read from: ${line.slice(0, 40)}`, async ($, on) => {
+    const w = world(on, { runMs: 30_000 })
+    await start($)
+    const running = bash($, './work.sh')
+    await w.clock.advance(1000)
+    w.write(`${line}\n`)
+    await w.clock.advance(4000)
+    const ui = await $.ui.mount(band('terminal'))
+    expect((await ui.find({ type: 'Text', text: /%$/ }))?.text).toBe(share)
+    await ui.unmount()
+    await w.clock.advance(30_000)
+    await running
+  })
+}
+
+/** Runs each command and says whether it took the time of a variant held in history. */
+async function takesPast($: Any, w: Any, command: string) {
+  const running = bash($, command)
+  await w.clock.advance(4000)
+  const text = await bandText($)
+  await w.clock.advance(40_000)
+  await running
+  return /from past runs/.test(text)
+}
+
+const past = (...names: string[]) => Object.fromEntries(names.map(n => [`family:${n}@/repo`, [{ bytes: 0, ms: 30_000 }]]))
+
+test('an inline edit, a helper or a brace list is not taken for the work', async ($, on) => {
+  const w = world(on, { runMs: 30_000, history: past('slow.sh') })
+  await start($)
+  expect(await takesPast($, w, "python3 - <<'EOF'\nprint(1)\nEOF\n./slow.sh 2>&1 | tail -5")).toBe(true)
+  expect(await takesPast($, w, 'log(){ date "$1"; }; log a; ./slow.sh a')).toBe(true)
+  expect(await takesPast($, w, 'mkdir -p out/{a,b} && ./slow.sh b')).toBe(true)
+  expect(await takesPast($, w, 'cp ${A} b && ./slow.sh c')).toBe(true)
+})
+
+test('inline and unnamed scripts share no time; the same command still does', async ($, on) => {
+  const w = world(on, { runMs: 30_000, history: past('python3 -', 'python3') })
+  await start($)
+  expect(await takesPast($, w, "python3 - <<'EOF'\nprint(1)\nEOF")).toBe(false)
+  expect(await takesPast($, w, 'python3 "$X"')).toBe(false)
+  expect(await takesPast($, w, 'python3 "$X"')).toBe(true)
+})
+
+test('subcommands of a group keep their own time', async ($, on) => {
+  const w = world(on, { runMs: 30_000, history: past('docker compose build') })
+  await start($)
+  expect(await takesPast($, w, 'docker compose -f a.yml build web')).toBe(true)
+  expect(await takesPast($, w, 'docker compose pull')).toBe(false)
+})
+
+test('a mounted app band redraws while its beam glides, then rests', async ($, on) => {
+  const w = world(on, { runMs: 60_000 })
+  await start($)
+  const running = bash($, 'ninja')
+  await w.clock.advance(1000)
+  w.write('[10/100] a.o\n')
+  await w.clock.advance(3000)
+  const ui = await $.ui.mount(band('desktop'))
+  const width = async () =>
+    Number.parseInt((await ui.findAll({})).find(x => x.type === 'Box' && x.props.position === 'absolute')?.props.width as string)
+  expect(await width()).toBe(10)
+  w.write('[50/100] b.o\n')
+  await w.clock.advance(1000)
+  const seen = [await width()]
+  for (let i = 0; i < 6; i++) {
+    await w.clock.advance(120)
+    seen.push(await width())
+  }
+  // Every step on the way moves forward, with no jump over half of it.
+  expect(seen.at(-1)).toBe(50)
+  for (let i = 1; i < seen.length; i++) {
+    expect(seen[i]! - seen[i - 1]!).toBeGreaterThanOrEqual(0)
+    expect(seen[i]! - seen[i - 1]!).toBeLessThan(20)
+  }
+  await ui.unmount()
+  await w.clock.advance(60_000)
+  await running
+})
+
+test('two counts printed in turn give no pace', async ($, on) => {
+  const w = world(on, { runMs: 300_000 })
+  await start($)
+  const running = bash($, 'docker build .')
+  await w.clock.advance(2000)
+  w.write('#8 [builder 2/10] RUN a\n')
+  await w.clock.advance(58_000)
+  w.write('#12 [web 5/8] RUN b\n')
+  await w.clock.advance(60_000)
+  w.write('#9 [builder 3/10] RUN c\n')
+  await w.clock.advance(4000)
+  w.write('#13 [web 7/8] RUN d\n')
+  await w.clock.advance(1000)
+  // By the whole time so far, not the four seconds between two stages.
+  expect(await bandText($)).toMatch(/~1[78]s left \(from its output\)/)
+  await w.clock.advance(300_000)
+  await running
+})
+
+test("docker's stages have no pace before the first fall either", async ($, on) => {
+  const w = world(on, { runMs: 300_000 })
+  await start($)
+  const running = bash($, 'npm ci && docker build .')
+  await w.clock.advance(1000)
+  w.write('added 12 packages\n')
+  await w.clock.advance(59_000)
+  w.write('#8 [builder 2/10] RUN a\n')
+  await w.clock.advance(4000)
+  w.write('#12 [web 7/8] RUN b\n')
+  await w.clock.advance(1000)
+  expect(await bandText($)).toMatch(/~(?:9|10)s left \(from its output\)/)
+  await w.clock.advance(300_000)
+  await running
+})
+
+test('on a time estimate the app beam is where the percentage says', async ($, on) => {
+  const w = world(on, { runMs: 9000, history: { 'ninja@/repo': [{ bytes: 0, ms: 10_000 }] } })
+  await start($)
+  const running = bash($, 'ninja')
+  await w.clock.advance(3000)
+  const ui = await $.ui.mount(band('desktop'))
+  for (let i = 0; i < 4; i++) {
+    await w.clock.advance(1000)
+    const width = (await ui.findAll({})).find(x => x.type === 'Box' && x.props.position === 'absolute')?.props.width
+    expect(width).toBe((await ui.find({ type: 'Text', text: /^\d+%$/ }))?.text)
+  }
+  await ui.unmount()
+  await w.clock.advance(60_000)
+  await running
+})
+
+test("maven's modules are counted as they are built, under any output", async ($, on) => {
+  const w = world(on, { runMs: 60_000 })
+  await start($)
+  const running = bash($, './mvnw package')
+  await w.clock.advance(1000)
+  const noise = '[INFO] --- compiler:3.11.0:compile @ app ---\n'.repeat(10)
+  w.write(`[INFO] Building app-core 1.0-SNAPSHOT                   [4/12]\n${noise}`)
+  await w.clock.advance(3000)
+  let ui = await $.ui.mount(band('terminal'))
+  expect((await ui.find({ type: 'Text', text: /%$/ }))?.text).toBe('25%')
+  await ui.unmount()
+  w.write(`[INFO] Building app-web 1.0-SNAPSHOT                   [12/12]\n${noise}`)
+  await w.clock.advance(1000)
+  ui = await $.ui.mount(band('terminal'))
+  expect((await ui.find({ type: 'Text', text: /%$/ }))?.text).toBe('92%')
+  await ui.unmount()
+  await w.clock.advance(60_000)
+  await running
+})
+
+test('a command is named by its work behind tests, loops, helpers and group flags', async ($, on) => {
+  const w = world(on, { runMs: 21_000 })
+  await start($)
+  for (const [command, name] of [
+    ['[[ -f a && -f b ]] && ./z.sh', 'z.sh'],
+    ['until ./ready.sh; do sleep 1; done', 'ready.sh'],
+    ['function go { ./real.sh; }; go', 'real.sh'],
+    ['notify(){ curl -s https://x; }; ./slow.sh', 'slow.sh'],
+    ['retry(){ for i in 1 2; do "$@" && return; done; }; retry ./slow.sh', 'slow.sh'],
+    ['retry(){ "$@"; }; retry 3 pytest -q ./tests', 'pytest'],
+    ['run(){ echo "+ $*"; "$@"; }; run npm ci', 'npm ci'],
+    ['log(){ date "$1"; }; log done; ./slow.sh', 'slow.sh'],
+    ['t(){ timeout 60 "$@"; }; t npm test', 'npm test'],
+    ['t(){ out=$("$@" 2>&1); }; t ./slow.sh', 'slow.sh'],
+    ['t(){ eval "$@"; }; t npm test', 'npm test'],
+    ['step(){ echo "== $1"; shift; "$@"; }; step "Unit tests" npm run lint', 'npm run lint'],
+    ['run(){ "$@"; }; LOG=/tmp/run.log run npm ci', 'npm ci'],
+    ['run(){ "$@"; }; run "$X"', 'run'],
+    ['mk(){ make -j8; }; ./slow.sh', 'slow.sh'],
+    ['mk(){ make -j8; }; mk', 'make'],
+    ['cd x && (main(){ ./k.sh; }; main)', 'k.sh'],
+    ['docker compose -p foo build', 'docker compose build'],
+    ['docker compose --profile dev build', 'docker compose build'],
+    ['aws s3 --region x sync a b', 'aws s3 sync'],
+  ] as const) {
+    const running = bash($, command)
+    await w.clock.advance(22_000)
+    await running
+    expect(w.toasts.at(-1)).toBe(`${name} finished after 21s`)
+  }
 })
